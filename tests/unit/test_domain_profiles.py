@@ -83,6 +83,40 @@ def test_calculus_profile_loads_without_pyyaml(monkeypatch: pytest.MonkeyPatch) 
     assert profile.forbidden_translations["dr"] == ["doctor", "bác sĩ", "tiến sĩ"]
 
 
+@pytest.mark.parametrize(
+    "domain",
+    [
+        "ai",
+        "artificial intelligence",
+        "machine learning",
+        "ml",
+        "deep-learning",
+        "computer vision",
+        "cv",
+        "reinforcement-learning",
+        "rl",
+    ],
+)
+def test_ai_programming_profile_aliases(domain: str) -> None:
+    profile = load_domain_profile(domain)
+
+    assert profile.profile_id == "ai_programming"
+    assert profile.artifact_id == "ai_programming@1"
+
+
+def test_ai_programming_profile_covers_ai_subdomains_and_ambiguities() -> None:
+    profile = load_domain_profile("general", explicit_profile="ai_programming")
+    terms = {str(term["original"]): term for term in profile.glossary_seeds}
+
+    assert terms["machine learning"]["vietnamese"] == "học máy"
+    assert terms["neural network"]["vietnamese"] == "mạng nơ-ron"
+    assert terms["object detection"]["vietnamese"] == "phát hiện đối tượng"
+    assert terms["reinforcement learning"]["vietnamese"] == "học tăng cường"
+    assert terms["PPO"]["spoken"] == "pi pi ô"
+    assert profile.forbidden_translations["model"] == ["người mẫu"]
+    assert profile.forbidden_translations["agent"] == ["đại lý", "nhân viên môi giới"]
+
+
 def test_batch_calculus_fixture_rejects_doctor_for_dr() -> None:
     fixture = json.loads(Path("tests/fixtures/calculus/protected_spans.json").read_text(encoding="utf-8"))
     profile = load_domain_profile("mathematics", explicit_profile="calculus")

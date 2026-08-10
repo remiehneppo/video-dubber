@@ -190,7 +190,12 @@ Important review rules:
 
 `project.domain` is the broad subject label passed into glossary and translation prompts. `project.domain_profile` selects a deterministic profile used for protected notation, glossary seeds, forbidden translations, source normalization, translation validation, and TTS spoken-text normalization.
 
-Current profile files live in `dubber/domain/`. The supported concrete profile is `dubber/domain/calculus.yaml`; `mathematics`, `math`, and `educational math` alias to it. Any unknown domain/profile currently falls back to the built-in `generic` profile, which preserves names, symbols, units, formulas, and numbers but does not load a YAML file or add deterministic protected-span rules.
+Current profile files live in `dubber/domain/`. Supported concrete profiles are:
+
+- `dubber/domain/calculus.yaml`: `mathematics`, `math`, and `educational math` alias to it.
+- `dubber/domain/ai_programming.yaml`: AI programming terminology spanning machine learning, deep learning, computer vision, and reinforcement learning. Common full names, hyphenated names, and acronyms such as `ai`, `ml`, `dl`, `cv`, and `rl` alias to it.
+
+Any unknown domain/profile falls back to the built-in `generic` profile, which preserves names, symbols, units, formulas, and numbers but does not load a YAML file or add deterministic protected-span rules.
 
 To create a new domain profile:
 

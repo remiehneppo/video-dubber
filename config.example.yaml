@@ -18,7 +18,7 @@ project:
   # override bằng --domain hoặc config riêng cho video chuyên ngành.
   domain: generic
   # Profile chi phối protected notation/glossary/prompt/validator/TTS. Generic không
-  # áp luật chuyên ngành; dùng calculus cho video toán có dr, dx, dy/dx, πr².
+  # áp luật chuyên ngành; dùng calculus cho video toán hoặc ai_programming cho video AI/ML/DL/CV/RL.
   domain_profile: generic
   # Giá trị mặc định mang tính mô tả; job hiện ghi output bên trong workspace job.
   output_dir: ./output

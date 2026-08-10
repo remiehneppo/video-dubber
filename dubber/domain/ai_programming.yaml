@@ -1,0 +1,86 @@
+id: ai_programming
+version: 1
+description: AI programming terminology for machine learning, deep learning, computer vision, and reinforcement learning.
+prompt_summary: >
+  This is AI programming content spanning machine learning, deep learning,
+  computer vision, and reinforcement learning. Use established Vietnamese
+  technical terminology while preserving code, identifiers, library and model
+  names, API names, command-line flags, tensor shapes, mathematical notation,
+  acronyms, and hardware names. Disambiguate technical meanings such as model,
+  agent, policy, reward, kernel, epoch, inference, and environment from their
+  everyday meanings. Keep one translation for each recurring term throughout
+  the video, and make acronym pronunciation natural for Vietnamese TTS.
+glossary_seeds:
+  - {original: artificial intelligence, vietnamese: trí tuệ nhân tạo, category: ai_core}
+  - {original: machine learning, vietnamese: học máy, category: ml_core}
+  - {original: deep learning, vietnamese: học sâu, category: dl_core}
+  - {original: computer vision, vietnamese: thị giác máy tính, category: cv_core}
+  - {original: reinforcement learning, vietnamese: học tăng cường, category: rl_core}
+  - {original: model, vietnamese: mô hình, category: ml_core, forbidden: [người mẫu]}
+  - {original: dataset, vietnamese: tập dữ liệu, category: data}
+  - {original: training set, vietnamese: tập huấn luyện, category: data}
+  - {original: validation set, vietnamese: tập xác thực, category: data}
+  - {original: test set, vietnamese: tập kiểm thử, category: data}
+  - {original: feature, vietnamese: đặc trưng, category: data}
+  - {original: label, vietnamese: nhãn, category: data}
+  - {original: tensor, vietnamese: tensor, category: programming}
+  - {original: pipeline, vietnamese: quy trình xử lý, category: programming}
+  - {original: inference, vietnamese: suy luận, category: ml_lifecycle}
+  - {original: fine-tuning, vietnamese: tinh chỉnh, category: ml_lifecycle}
+  - {original: checkpoint, vietnamese: điểm kiểm tra mô hình, category: ml_lifecycle}
+  - {original: epoch, vietnamese: epoch, category: training, forbidden: [thời đại, kỷ nguyên]}
+  - {original: batch, vietnamese: lô dữ liệu, category: training}
+  - {original: learning rate, vietnamese: tốc độ học, category: training}
+  - {original: loss function, vietnamese: hàm mất mát, category: training}
+  - {original: gradient descent, vietnamese: hạ gradient, category: optimization}
+  - {original: backpropagation, vietnamese: lan truyền ngược, category: optimization}
+  - {original: optimizer, vietnamese: bộ tối ưu hóa, category: optimization}
+  - {original: overfitting, vietnamese: quá khớp, category: evaluation}
+  - {original: underfitting, vietnamese: chưa khớp, category: evaluation}
+  - {original: precision, vietnamese: độ chính xác dương tính, category: metric}
+  - {original: recall, vietnamese: độ bao phủ, category: metric}
+  - {original: neural network, vietnamese: mạng nơ-ron, category: dl_architecture}
+  - {original: layer, vietnamese: lớp, category: dl_architecture}
+  - {original: activation function, vietnamese: hàm kích hoạt, category: dl_architecture}
+  - {original: embedding, vietnamese: biểu diễn nhúng, category: dl_architecture}
+  - {original: Transformer, vietnamese: Transformer, category: dl_architecture}
+  - {original: large language model, vietnamese: mô hình ngôn ngữ lớn, category: dl_architecture}
+  - {original: convolutional neural network, vietnamese: mạng nơ-ron tích chập, category: cv_architecture}
+  - {original: convolution, vietnamese: phép tích chập, category: cv_operation}
+  - {original: kernel, vietnamese: nhân tích chập, category: cv_operation, forbidden: [hạt nhân nguyên tử]}
+  - {original: image classification, vietnamese: phân loại ảnh, category: cv_task}
+  - {original: object detection, vietnamese: phát hiện đối tượng, category: cv_task}
+  - {original: bounding box, vietnamese: hộp giới hạn, category: cv_annotation}
+  - {original: semantic segmentation, vietnamese: phân đoạn ngữ nghĩa, category: cv_task}
+  - {original: instance segmentation, vietnamese: phân đoạn thực thể, category: cv_task}
+  - {original: intersection over union, vietnamese: tỷ lệ phần giao trên phần hợp, category: cv_metric}
+  - {original: agent, vietnamese: tác tử, category: rl_core, forbidden: [đại lý, nhân viên môi giới]}
+  - {original: environment, vietnamese: môi trường, category: rl_core}
+  - {original: state, vietnamese: trạng thái, category: rl_core}
+  - {original: action, vietnamese: hành động, category: rl_core}
+  - {original: reward, vietnamese: phần thưởng, category: rl_core}
+  - {original: policy, vietnamese: chính sách hành động, category: rl_core, forbidden: [chính sách công]}
+  - {original: value function, vietnamese: hàm giá trị, category: rl_core}
+  - {original: episode, vietnamese: lượt tương tác, category: rl_training}
+  - {original: Q-learning, vietnamese: Q-learning, category: rl_algorithm}
+  - {original: deep Q-network, vietnamese: mạng Q sâu, category: rl_algorithm}
+  - {original: proximal policy optimization, vietnamese: tối ưu hóa chính sách lân cận, category: rl_algorithm}
+  - {original: AI, vietnamese: trí tuệ nhân tạo, category: acronym, spoken: ây ai, display: AI}
+  - {original: ML, vietnamese: học máy, category: acronym, spoken: em eo, display: ML}
+  - {original: DL, vietnamese: học sâu, category: acronym, spoken: đi eo, display: DL}
+  - {original: CV, vietnamese: thị giác máy tính, category: acronym, spoken: xi vi, display: CV}
+  - {original: RL, vietnamese: học tăng cường, category: acronym, spoken: a eo, display: RL}
+  - {original: LLM, vietnamese: mô hình ngôn ngữ lớn, category: acronym, spoken: eo eo em, display: LLM}
+  - {original: CNN, vietnamese: mạng nơ-ron tích chập, category: acronym, spoken: xi en en, display: CNN}
+  - {original: RNN, vietnamese: mạng nơ-ron hồi quy, category: acronym, spoken: a en en, display: RNN}
+  - {original: GPU, vietnamese: bộ xử lý đồ họa, category: hardware, spoken: gi pi diu, display: GPU}
+  - {original: CUDA, vietnamese: CUDA, category: platform, spoken: cu đa, display: CUDA}
+  - {original: IoU, vietnamese: tỷ lệ phần giao trên phần hợp, category: acronym, spoken: ai ô diu, display: IoU}
+  - {original: DQN, vietnamese: mạng Q sâu, category: acronym, spoken: đi kiu en, display: DQN}
+  - {original: PPO, vietnamese: tối ưu hóa chính sách lân cận, category: acronym, spoken: pi pi ô, display: PPO}
+forbidden_translations:
+  model: [người mẫu]
+  epoch: [thời đại, kỷ nguyên]
+  kernel: [hạt nhân nguyên tử]
+  agent: [đại lý, nhân viên môi giới]
+  policy: [chính sách công]

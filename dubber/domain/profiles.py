@@ -48,6 +48,22 @@ class DomainProfile:
 
 
 _PROFILE_ALIASES = {
+    "ai": "ai_programming",
+    "artificial intelligence": "ai_programming",
+    "ai programming": "ai_programming",
+    "ai_programming": "ai_programming",
+    "machine learning": "ai_programming",
+    "machine-learning": "ai_programming",
+    "ml": "ai_programming",
+    "deep learning": "ai_programming",
+    "deep-learning": "ai_programming",
+    "dl": "ai_programming",
+    "computer vision": "ai_programming",
+    "computer-vision": "ai_programming",
+    "cv": "ai_programming",
+    "reinforcement learning": "ai_programming",
+    "reinforcement-learning": "ai_programming",
+    "rl": "ai_programming",
     "calculus": "calculus",
     "mathematics": "calculus",
     "math": "calculus",
@@ -60,13 +76,15 @@ _WORD_BOUNDARY = r"(?<![A-Za-zÀ-ỹ]){token}(?![A-Za-zÀ-ỹ])"
 def load_domain_profile(domain: str, explicit_profile: str = "") -> DomainProfile:
     requested = (explicit_profile or domain or "general").strip().lower()
     profile_id = _PROFILE_ALIASES.get(requested, requested)
-    if profile_id != "calculus":
-        return DomainProfile(
-            profile_id="generic",
-            version="1",
-            prompt_summary="Generic educational content. Preserve names, symbols, units, formulas, and numbers exactly when translation would change meaning.",
-        )
-    return _load_calculus_profile()
+    if profile_id == "calculus":
+        return _load_calculus_profile()
+    if profile_id == "ai_programming":
+        return _load_ai_programming_profile()
+    return DomainProfile(
+        profile_id="generic",
+        version="1",
+        prompt_summary="Generic educational content. Preserve names, symbols, units, formulas, and numbers exactly when translation would change meaning.",
+    )
 
 
 def detect_protected_spans(text: str, profile: DomainProfile) -> list[ProtectedSpan]:
@@ -192,6 +210,21 @@ def _load_calculus_profile() -> DomainProfile:
     data = _load_yaml(Path(__file__).with_name("calculus.yaml"))
     return DomainProfile(
         profile_id=str(data.get("id", "calculus")),
+        version=str(data.get("version", "1")),
+        prompt_summary=str(data.get("prompt_summary", "")).strip(),
+        glossary_seeds=list(data.get("glossary_seeds", [])),
+        forbidden_translations={
+            str(key): [str(item) for item in value]
+            for key, value in dict(data.get("forbidden_translations", {})).items()
+            if isinstance(value, list)
+        },
+    )
+
+
+def _load_ai_programming_profile() -> DomainProfile:
+    data = _load_yaml(Path(__file__).with_name("ai_programming.yaml"))
+    return DomainProfile(
+        profile_id=str(data.get("id", "ai_programming")),
         version=str(data.get("version", "1")),
         prompt_summary=str(data.get("prompt_summary", "")).strip(),
         glossary_seeds=list(data.get("glossary_seeds", [])),
