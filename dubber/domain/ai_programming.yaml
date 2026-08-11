@@ -9,7 +9,9 @@ prompt_summary: >
   acronyms, and hardware names. Disambiguate technical meanings such as model,
   agent, policy, reward, kernel, epoch, inference, and environment from their
   everyday meanings. Keep one translation for each recurring term throughout
-  the video, and make acronym pronunciation natural for Vietnamese TTS.
+  the video. Preserve English technical terms, acronyms, library names, and
+  code identifiers without phonetic transliteration unless an explicit
+  protected pronunciation rule is provided.
 glossary_seeds:
   - {original: artificial intelligence, vietnamese: trí tuệ nhân tạo, category: ai_core}
   - {original: machine learning, vietnamese: học máy, category: ml_core}

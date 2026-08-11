@@ -117,7 +117,7 @@ def _translation_system_prompt(
         profile_lines = [f"Domain profile {profile.artifact_id}: {profile.prompt_summary}"]
         if generate_spoken_text:
             profile_lines.append(
-                "Protected notation is binding: keep required display/spoken forms for names, symbols, variables, formulas, units, and acronyms."
+                "Only entries in protected_spans have binding pronunciation rules; use their exact display/spoken forms and do not invent pronunciation rules for other tokens."
             )
         else:
             profile_lines.extend(
@@ -132,8 +132,13 @@ def _translation_system_prompt(
     spoken_text_guidance = (
         "For each segment, return display_text for subtitles and spoken_text for TTS-ready speech. "
         "display_text should be natural Vietnamese for reading/display and may preserve symbols when suitable. "
-        "spoken_text must write how the TTS should pronounce the same meaning: separate letters, symbols, acronyms, formulas, variable-like tokens, units, and names that could be merged or misread. "
-        "Use protected_spans spoken values exactly. Examples: dy as notation should be spoken d y, not one blended syllable; oxy as a symbol-like letter sequence should be spoken o x y, not an ordinary word.\n"
+        "spoken_text must preserve the same wording as display_text except for explicit protected pronunciation rules. "
+        "Preserve English technical terms, code, identifiers, library names, model names, API names, and command names exactly as written in display_text. "
+        "Do not split English words or code identifiers into individual letters. "
+        "Do not transliterate English technical terms into Vietnamese phonetic spellings. "
+        "For example, keep env.reset, action_space, Gymnasium, and PyTorch unchanged. "
+        "Change or spell out an acronym, symbol, formula, variable, or unit only when protected_spans provides a non-empty spoken value; use that value exactly. "
+        "Otherwise copy the token unchanged from display_text.\n"
         if generate_spoken_text
         else "Produce subtitle/display translation only; the pipeline derives spoken_text deterministically from display_text and protected notation.\n"
     )
@@ -2021,6 +2026,85 @@ def _timeline_overflow_by_cue(speech_timeline: dict[str, object]) -> dict[str, i
     return overflow_by_cue
 
 
+def _tts_completed_row_path(ctx: StageContext, segment_id: str) -> Path:
+    return ctx.paths.raw_dir / "tts" / f"{segment_id}.row.json"
+
+
+def _save_tts_completed_row(ctx: StageContext, row: dict[str, object]) -> None:
+    write_json_atomic(_tts_completed_row_path(ctx, str(row["segment_id"])), row)
+
+
+def _tts_row_from_completed_checkpoint(
+    ctx: StageContext,
+    segment: dict[str, object],
+    artifact: str | None,
+) -> dict[str, object] | None:
+    if not artifact:
+        return None
+    audio_path = ctx.paths.resolve_relative(artifact)
+    if not audio_path.exists() or not audio_path.is_file():
+        return None
+    segment_id = str(segment["segment_id"])
+    row_path = _tts_completed_row_path(ctx, segment_id)
+    if not row_path.exists():
+        return None
+    row = read_json(row_path)
+    if not isinstance(row, dict):
+        return None
+    required_keys = {
+        "segment_id",
+        "cue_id",
+        "target_start_ms",
+        "target_end_ms",
+        "original_start_ms",
+        "original_end_ms",
+        "commentary_delay_ms",
+        "orig_duration_ms",
+        "tts_duration_ms",
+        "alignment_action",
+        "stretch_ratio",
+        "overflow_ms",
+        "available_overflow_ms",
+        "target_window_ms",
+        "raw_audio_path",
+        "audio_path",
+        "warnings",
+        "provider_metadata",
+        "synthesis_attempts",
+        "rephrase_attempts",
+        "final_text",
+        "final_text_chars",
+        "source_text",
+        "source_text_chars",
+        "display_text",
+        "spoken_text",
+        "parent_segment_ids",
+    }
+    available_overflow_ms = min(
+        ctx.config.tts_service.max_overflow_ms,
+        int(segment.get("timeline_usable_overflow_ms", 0)),
+    )
+    expected_values = {
+        "segment_id": segment_id,
+        "cue_id": segment_id,
+        "audio_path": artifact,
+        "target_start_ms": int(segment["start_ms"]) + ctx.config.tts_service.start_delay_ms,
+        "original_start_ms": int(segment["start_ms"]),
+        "original_end_ms": int(segment["end_ms"]),
+        "commentary_delay_ms": ctx.config.tts_service.start_delay_ms,
+        "orig_duration_ms": int(segment["duration_ms"]),
+        "available_overflow_ms": available_overflow_ms,
+        "target_window_ms": int(segment["duration_ms"]) + available_overflow_ms,
+        "source_text": segment["source_text"],
+        "display_text": _tts_display_text_for_segment(segment),
+        "spoken_text": _tts_text_for_segment(segment),
+        "parent_segment_ids": list(segment.get("parent_segment_ids", [])),
+    }
+    if not required_keys.issubset(row) or any(row.get(key) != value for key, value in expected_values.items()):
+        return None
+    return dict(row)
+
+
 def run_tts(
     ctx: StageContext,
     duration_ms: int,
@@ -2068,13 +2152,21 @@ def run_tts(
     for index, segment in enumerate(segments):
         cue_id = str(segment["segment_id"])
         prior_row = existing_by_id.get(cue_id)
+        checkpoint_entry = checkpoint.segments[cue_id]
         reusable = (
-            checkpoint.segments[cue_id].status == StageStatus.COMPLETED
+            checkpoint_entry.status == StageStatus.COMPLETED
             and prior_row is not None
             and ctx.paths.resolve_relative(str(prior_row["audio_path"])).exists()
         )
         if reusable:
             rows_by_id[cue_id] = prior_row
+        elif checkpoint_entry.status == StageStatus.COMPLETED:
+            rebuilt_row = _tts_row_from_completed_checkpoint(ctx, segment, checkpoint_entry.artifact)
+            if rebuilt_row is not None:
+                rows_by_id[cue_id] = rebuilt_row
+            else:
+                checkpoint.mark(cue_id, StageStatus.PENDING)
+                pending.append((index, segment))
         else:
             pending.append((index, segment))
 
@@ -2161,6 +2253,7 @@ def run_tts(
                 row["spoken_text"] = _tts_text_for_segment(segment)
                 row["parent_segment_ids"] = list(segment.get("parent_segment_ids", []))
                 rows_by_id[cue_id] = row
+                _save_tts_completed_row(ctx, row)
                 checkpoint.mark(cue_id, StageStatus.COMPLETED, artifact=str(row["audio_path"]))
                 completed_count += 1
             checkpoint.save()
@@ -2250,6 +2343,7 @@ def run_tts(
             spoken_text = _tts_text_for_segment(segment)
             display_text = _tts_display_text_for_segment(segment)
             row["final_text"] = spoken_text
+            row["final_text_chars"] = len(spoken_text)
             row["display_text"] = display_text
             row["spoken_text"] = spoken_text
             row["semantic_metrics"] = {
@@ -2261,8 +2355,10 @@ def run_tts(
             }
             row["cue_id"] = cue_id
             row["source_text"] = segment["source_text"]
+            row["source_text_chars"] = len(str(segment.get("source_text", "")))
             row["parent_segment_ids"] = list(segment.get("parent_segment_ids", []))
             rows_by_id[cue_id] = row
+            _save_tts_completed_row(ctx, row)
             checkpoint.mark(cue_id, StageStatus.COMPLETED, artifact=str(row["audio_path"]))
             checkpoint.save()
             write_json_atomic(

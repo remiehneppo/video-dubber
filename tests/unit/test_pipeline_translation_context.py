@@ -8,6 +8,7 @@ import pytest
 from dubber.core.enums import StageName, StageStatus
 from dubber.core.models import DubberConfig, DubbingCueConfig, ProjectConfig, TranslationConfig, TTSServiceConfig
 from dubber.core.paths import WorkspacePaths
+from dubber.domain.profiles import load_domain_profile
 from dubber.orchestrator.artifact_manifest import ArtifactManifest
 from dubber.orchestrator.checkpoint_store import CheckpointStore
 from dubber.orchestrator.segment_checkpoint_store import SegmentCheckpointStore
@@ -133,17 +134,22 @@ def test_normalize_glossary_term_accepts_string_items() -> None:
 
 def test_translation_prompt_and_schema_require_spoken_text_when_enabled() -> None:
     instruction = _translation_instruction(generate_spoken_text=True)
-    prompt = _translation_system_prompt("AI", generate_spoken_text=True)
+    prompt = _translation_system_prompt(
+        "AI",
+        profile=load_domain_profile("ai_programming"),
+        generate_spoken_text=True,
+    )
     schema = _translation_response_schema(generate_spoken_text=True)
     segment_schema = schema["properties"]["segments"]["items"]
 
     assert "display_text" in instruction
     assert "spoken_text" in instruction
     assert "TTS-ready" in prompt
-    assert "symbols" in prompt
-    assert "acronyms" in prompt
-    assert "d y" in prompt
-    assert "o x y" in prompt
+    assert "Do not split English words or code identifiers into individual letters" in prompt
+    assert "Do not transliterate English technical terms into Vietnamese phonetic spellings" in prompt
+    assert "env.reset, action_space, Gymnasium, and PyTorch" in prompt
+    assert "only when protected_spans provides a non-empty spoken value" in prompt
+    assert "do not invent pronunciation rules for other tokens" in prompt
     assert "display_text" in segment_schema["required"]
     assert "spoken_text" in segment_schema["required"]
     assert "spoken_text" in segment_schema["properties"]

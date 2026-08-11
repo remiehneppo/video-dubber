@@ -16,6 +16,7 @@ from dubber.core.models import DubberConfig, RuntimeConfig
 from dubber.core.paths import WorkspacePaths
 from dubber.orchestrator.artifact_manifest import ArtifactManifest
 from dubber.orchestrator.checkpoint_store import CheckpointStore
+from dubber.orchestrator.segment_checkpoint_store import SegmentCheckpointStore
 from dubber.pipeline import stages
 from dubber.pipeline.stage_context import StageContext
 from dubber.providers.factory import ProviderBundle
@@ -198,6 +199,118 @@ def test_saved_tts_override_is_applied_on_later_resume(tmp_path: Path, monkeypat
     manifest = json.loads(ctx.paths.artifact_path("tts_manifest.v1.json").read_text(encoding="utf-8"))
     assert manifest["segments"][0]["display_text"] == "saved display"
     assert manifest["segments"][0]["spoken_text"] == "saved spoken"
+
+
+def test_run_tts_regenerates_when_completed_checkpoint_has_no_exact_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cue = _cue("cue_1", start_ms=0, spoken_text="cached speech")
+    ctx = _context(tmp_path, [cue])
+    final = ctx.paths.tts_dir / "cue_1.wav"
+    raw = ctx.paths.tts_dir / "cue_1.raw.wav"
+    synthesize_tone_wav(raw, 900)
+    synthesize_tone_wav(final, 900)
+    checkpoint = SegmentCheckpointStore.create(
+        ctx.paths.artifact_path("tts_segments.v1.json"),
+        stage=StageName.TTS.value,
+        segment_ids=["cue_1"],
+    )
+    checkpoint.mark("cue_1", StageStatus.COMPLETED, artifact=ctx.paths.to_relative(final))
+    checkpoint.save()
+    attempts: list[str] = []
+
+    async def fake_produce_provider_tts_segment(**kwargs):
+        attempts.append(str(kwargs["text"]))
+        return _row(ctx, kwargs["segment"], str(kwargs["text"]))
+
+    monkeypatch.setattr(stages, "produce_provider_tts_segment", fake_produce_provider_tts_segment)
+    monkeypatch.setattr(stages, "assemble_commentary_track", lambda **kwargs: synthesize_tone_wav(kwargs["output_audio"], 1000))
+
+    stages.run_tts(ctx, 1000)
+
+    assert attempts == ["cached speech"]
+    manifest = json.loads(ctx.paths.artifact_path("tts_manifest.v1.json").read_text(encoding="utf-8"))
+    assert manifest["segments"][0]["segment_id"] == "cue_1"
+    assert manifest["segments"][0]["audio_path"] == "tts/cue_1.wav"
+    assert manifest["segments"][0]["spoken_text"] == "cached speech"
+
+
+def test_run_tts_recovers_exact_completed_row_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cue = _cue("cue_1", start_ms=0, spoken_text="original spoken text")
+    ctx = _context(tmp_path, [cue])
+    write_json_atomic(
+        ctx.paths.artifact_path("speech_timeline.v1.json"),
+        {
+            "schema_version": "1.0",
+            "speech_intervals": [],
+            "silence_intervals": [{"preceding_cue_id": "cue_1", "usable_overflow_ms": 300}],
+        },
+    )
+    segment = {**cue, "segment_id": "cue_1", "timeline_usable_overflow_ms": 300}
+    row = _row(ctx, segment, "shortened text")
+    row.update({
+        "cue_id": "cue_1",
+        "display_text": "original spoken text",
+        "spoken_text": "original spoken text",
+        "source_text": cue["source_text"],
+        "source_text_chars": len(str(cue["source_text"])),
+        "parent_segment_ids": cue["parent_segment_ids"],
+        "target_end_ms": 1000,
+        "original_start_ms": 0,
+        "original_end_ms": 1000,
+        "commentary_delay_ms": 0,
+        "stretch_ratio": 1.3,
+        "overflow_ms": 0,
+        "available_overflow_ms": 300,
+        "target_window_ms": 1300,
+        "warnings": ["tts_duration_near_hard_limit"],
+        "provider_metadata": {"voice": "test"},
+        "synthesis_attempts": 4,
+        "rephrase_attempts": 2,
+        "final_text_chars": len("shortened text"),
+        "quality_attempts": [{"attempt": 4, "semantic_ok": True}],
+    })
+    write_json_atomic(ctx.paths.raw_dir / "tts" / "cue_1.row.json", row)
+    checkpoint = SegmentCheckpointStore.create(
+        ctx.paths.artifact_path("tts_segments.v1.json"),
+        stage=StageName.TTS.value,
+        segment_ids=["cue_1"],
+    )
+    checkpoint.mark("cue_1", StageStatus.COMPLETED, artifact=str(row["audio_path"]))
+    checkpoint.save()
+
+    async def fail_produce_provider_tts_segment(**kwargs):
+        raise AssertionError("exact completed row should be reused")
+
+    monkeypatch.setattr(stages, "produce_provider_tts_segment", fail_produce_provider_tts_segment)
+    monkeypatch.setattr(stages, "assemble_commentary_track", lambda **kwargs: synthesize_tone_wav(kwargs["output_audio"], 1000))
+
+    stages.run_tts(ctx, 1000)
+
+    manifest = json.loads(ctx.paths.artifact_path("tts_manifest.v1.json").read_text(encoding="utf-8"))
+    recovered = manifest["segments"][0]
+    assert recovered["final_text"] == "shortened text"
+    assert recovered["final_text_chars"] == len("shortened text")
+    assert recovered["stretch_ratio"] == 1.3
+    assert recovered["rephrase_attempts"] == 2
+    assert recovered["semantic_metrics"] == row["semantic_metrics"]
+    assert recovered["quality_attempts"] == row["quality_attempts"]
+
+
+def test_run_tts_mock_resume_preserves_semantic_metrics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = _context(tmp_path, [_cue("cue_1", start_ms=0, spoken_text="mock speech")])
+    ctx.provider_mode = "mock"
+    monkeypatch.setattr(stages, "assemble_commentary_track", lambda **kwargs: synthesize_tone_wav(kwargs["output_audio"], 1000))
+
+    stages.run_tts(ctx, 1000)
+    ctx.paths.artifact_path("tts_manifest.v1.json").unlink()
+
+    def fail_produce_mock_tts_segment(**kwargs):
+        raise AssertionError("persisted mock row should be reused")
+
+    monkeypatch.setattr(stages, "produce_mock_tts_segment", fail_produce_mock_tts_segment)
+    stages.run_tts(ctx, 1000)
+
+    manifest = json.loads(ctx.paths.artifact_path("tts_manifest.v1.json").read_text(encoding="utf-8"))
+    assert manifest["segments"][0]["semantic_metrics"]["mock"] is True
 
 
 def test_run_tts_passes_semantic_validation_toggle_to_producer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
