@@ -130,51 +130,59 @@ def _translation_system_prompt(
     else:
         profile_text = ""
     spoken_text_guidance = (
-        "For each segment, return display_text for subtitles and spoken_text for TTS-ready speech. "
-        "display_text should be natural Vietnamese for reading/display and may preserve symbols when suitable. "
-        "spoken_text must preserve the same wording as display_text except for explicit protected pronunciation rules. "
-        "Preserve English technical terms, code, identifiers, library names, model names, API names, and command names exactly as written in display_text. "
-        "Do not split English words or code identifiers into individual letters. "
-        "Do not transliterate English technical terms into Vietnamese phonetic spellings. "
-        "For example, keep env.reset, action_space, Gymnasium, and PyTorch unchanged. "
-        "Change or spell out an acronym, symbol, formula, variable, or unit only when protected_spans provides a non-empty spoken value; use that value exactly. "
-        "Otherwise copy the token unchanged from display_text.\n"
+        "TEXT FIELDS:\n"
+        "- Set vi_text equal to display_text. display_text is natural subtitle text and may preserve suitable notation.\n"
+        "- spoken_text is the TTS-ready version of display_text: keep the same words and meaning, changing only tokens with an explicit non-empty protected_spans spoken value.\n"
+        "- Preserve English technical terms, code, identifiers, library names, model names, API names, and command names exactly as written in display_text.\n"
+        "- Do not split English words or code identifiers into individual letters. Do not transliterate English technical terms into Vietnamese phonetic spellings.\n"
+        "- For example, keep env.reset, action_space, Gymnasium, and PyTorch unchanged.\n"
+        "- Change or spell out an acronym, symbol, formula, variable, or unit only when protected_spans provides a non-empty spoken value; use that value exactly. Otherwise copy the token unchanged from display_text.\n"
         if generate_spoken_text
-        else "Produce subtitle/display translation only; the pipeline derives spoken_text deterministically from display_text and protected notation.\n"
+        else (
+            "TEXT FIELDS:\n"
+            "- Set vi_text equal to display_text and produce subtitle/display translation only.\n"
+            "- Do not return spoken_text; the pipeline derives spoken_text deterministically from display_text and protected notation.\n"
+        )
     )
+    retry_text = f"\n{retry_instruction.strip()}\n" if retry_instruction.strip() else ""
     return (
-        f"You translate target_segments from a {domain} educational video transcript into natural Vietnamese dubbing text.\n"
+        f"ROLE: Translate target_segments from a {domain} educational video transcript into natural Vietnamese dubbing text.\n"
         f"{profile_text}"
-        "Return raw JSON only.\n"
-        "Translate only target_segments. Use context_before and context_after only to resolve meaning, pronouns, sentence continuations, terminology, and tone.\n"
-        "Do not output translations for context-only segments.\n"
-        "Preserve every required target segment_id exactly and return exactly one output object per required_target_segment_id.\n"
-        "If a target segment begins or ends mid-sentence, translate it as a natural Vietnamese continuation that fits the neighboring context without duplicating the context.\n"
-        "Do not translate word by word or preserve awkward English syntax. First understand the speaker's intent, then rephrase the idea as a natural Vietnamese explanation.\n"
-        "Prefer smooth, idiomatic Vietnamese that a teacher would actually say aloud; combine, reorder, or simplify clauses when that makes the meaning clearer.\n"
-        "Use locked glossary terms when their originals appear or clearly apply; preserve names, formulas, symbols, variables, units, and numbers accurately.\n"
+        "PRIORITY: protected_spans (binding display/spoken values) > locked glossary > domain profile > general style guidance.\n"
+        "OUTPUT CONTRACT:\n"
+        "- Return exactly one raw JSON object matching the supplied schema; no Markdown or commentary.\n"
+        "- Return exactly one segment object for each required_target_segment_id, in the same order, with the segment_id copied exactly. Return no other IDs.\n"
+        "SCOPE AND CONTEXT:\n"
+        "- Translate only target_segments. Never output, quote, summarize, or merge text from context_before or context_after.\n"
+        "- Use context only to resolve meaning, references, sentence continuations, terminology, and tone.\n"
+        "- For a mid-sentence boundary, write a natural continuation without repeating words or ideas already covered by neighboring context.\n"
+        "TRANSLATION QUALITY:\n"
+        "- Preserve the complete meaning, factual relationships, negation, emphasis, names, numbers, and technical details; do not add explanations absent from the source.\n"
+        "- Translate the intended idea, not individual words or English syntax. Use concise, idiomatic Vietnamese that an instructor would naturally say aloud.\n"
+        "- Reorder or simplify clauses only when meaning and emphasis remain intact.\n"
+        "TERMINOLOGY:\n"
+        "- Treat protected_spans as exact binding constraints. Use a locked glossary translation when its original appears or unambiguously applies.\n"
+        "- Preserve names, formulas, symbols, variables, units, numbers, code, and identifiers accurately. Never turn notation into an unrelated ordinary word or title.\n"
         f"{spoken_text_guidance}"
-        "Optimize for spoken Vietnamese: clear, concise, educational, and easy for TTS to read. Avoid overly literal English word order.\n"
-        "Keep vi_text/display_text short enough for the segment duration when possible, but never drop technical meaning.\n"
-        "Fill used_terms with glossary original terms actually used; use translation_warnings for uncertainty, missing context, or length risk."
-        f"{retry_instruction}"
+        "FINAL CHECK:\n"
+        "- Keep display_text concise enough for the segment duration when possible, but never drop technical meaning merely to shorten it.\n"
+        "- List only glossary original terms actually used in used_terms. Report uncertainty, missing context, or timing risk in translation_warnings; otherwise use an empty array.\n"
+        "- Before responding, verify ID coverage, field completeness, protected spans, and JSON validity."
+        f"{retry_text}"
     )
 
 
 def _translation_instruction(*, generate_spoken_text: bool = True) -> str:
     if generate_spoken_text:
         return (
-            "Return exactly one JSON object with a segments array. "
-            "Return exactly one object for every required target ID and no objects for context-only IDs. "
-            "For each object include segment_id, vi_text, display_text, spoken_text, used_terms, length_ratio, and translation_warnings. "
-            "vi_text may match display_text; display_text is for subtitles, and spoken_text is TTS-ready wording for the same meaning."
+            "Translate every required_target_segment_id exactly once and return only the schema-defined JSON object. "
+            "For each segment, set vi_text equal to display_text and provide spoken_text as its TTS-ready form under the protected_spans rules."
         )
     return (
-        "Return exactly one JSON object with a segments array. "
-        "Return exactly one object for every required target ID and no objects for context-only IDs. "
-        "For each object include segment_id, vi_text, used_terms, length_ratio, and translation_warnings. "
-        "You may include display_text as an alias of vi_text; do not return spoken_text."
+        "Translate every required_target_segment_id exactly once and return only the schema-defined JSON object. "
+        "For each segment, set vi_text equal to display_text; do not return spoken_text."
     )
+
 
 def _translation_blocks(ctx: StageContext, segments: list[dict[str, object]]) -> list[TranslationContextBlock]:
     config = ctx.config.translation

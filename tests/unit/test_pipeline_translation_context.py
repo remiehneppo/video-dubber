@@ -150,6 +150,9 @@ def test_translation_prompt_and_schema_require_spoken_text_when_enabled() -> Non
     assert "env.reset, action_space, Gymnasium, and PyTorch" in prompt
     assert "only when protected_spans provides a non-empty spoken value" in prompt
     assert "do not invent pronunciation rules for other tokens" in prompt
+    assert "protected_spans (binding display/spoken values) > locked glossary > domain profile" in prompt
+    assert "Never output, quote, summarize, or merge text from context_before or context_after" in prompt
+    assert "set vi_text equal to display_text" in instruction
     assert "display_text" in segment_schema["required"]
     assert "spoken_text" in segment_schema["required"]
     assert "spoken_text" in segment_schema["properties"]
