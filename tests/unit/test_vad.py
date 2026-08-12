@@ -6,7 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from dubber.audio.silero_vad import _run_model, ensure_silero_model, post_process_speech_intervals
+from dubber.audio.silero_vad import (
+    _read_mono_16k_float32,
+    _run_model,
+    ensure_silero_model,
+    post_process_speech_intervals,
+)
 from dubber.audio.vad import VadConfig, detect_segments
 
 
@@ -229,6 +234,39 @@ def test_silero_run_model_includes_context_buffer() -> None:
     _run_model(fake_session, np.arange(1024, dtype=np.float32), np)
 
     assert fake_session.input_shapes == [(1, 576), (1, 576)]
+
+
+def test_silero_audio_reader_streams_wav_in_bounded_blocks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    np = pytest.importorskip("numpy")
+    wav_path = tmp_path / "streamed.wav"
+    _write_wav(wav_path, [("tone", 2000)], sample_rate=44_100)
+    with wave.open(str(wav_path), "rb") as wav:
+        source = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
+    positions = np.arange(32_000, dtype=np.float64) * 44_100 / 16_000
+    left = np.floor(positions).astype(np.int64)
+    right = np.minimum(left + 1, len(source) - 1)
+    fractions = (positions - left).astype(np.float32)
+    expected = source[left] * (1.0 - fractions) + source[right] * fractions
+    read_sizes: list[int] = []
+    original_readframes = wave.Wave_read.readframes
+
+    def tracked_readframes(reader: wave.Wave_read, frame_count: int) -> bytes:
+        read_sizes.append(frame_count)
+        return original_readframes(reader, frame_count)
+
+    monkeypatch.setattr(wave.Wave_read, "readframes", tracked_readframes)
+
+    chunks, duration_ms = _read_mono_16k_float32(wav_path, np)
+    samples = np.concatenate(list(chunks))
+
+    assert duration_ms == 2000
+    assert len(samples) == 32_000
+    np.testing.assert_allclose(samples, expected, rtol=0, atol=1e-7)
+    assert read_sizes
+    assert max(read_sizes) <= 65_536
 
 
 def test_silero_model_downloads_when_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

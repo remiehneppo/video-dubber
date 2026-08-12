@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import math
-import struct
 import wave
 from urllib.request import urlretrieve
 from dataclasses import dataclass, field
@@ -11,6 +9,7 @@ from typing import Iterable
 
 SAMPLE_RATE = 16_000
 WINDOW_SAMPLES = 512
+READ_FRAMES = 65_536
 DEFAULT_MODEL_URL = "https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx"
 
 
@@ -39,9 +38,9 @@ def detect_silero_segments(wav_path: Path, config) -> list[SileroVadSegment]:
     except ModuleNotFoundError as exc:
         raise SileroVadUnavailable("silero_vad_unavailable: install video-dubber[silero] to use vad.mode=silero_vad") from exc
 
-    samples, duration_ms = _read_mono_16k_float32(wav_path)
+    samples, duration_ms = _read_mono_16k_float32(wav_path, np)
     session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
-    probabilities = _run_model(session, np.asarray(samples, dtype=np.float32), np)
+    probabilities = _run_model(session, samples, np)
     intervals = _probabilities_to_intervals(
         probabilities,
         threshold=float(config.silero_threshold),
@@ -225,41 +224,53 @@ def _probabilities_to_intervals(probabilities: list[float], *, threshold: float,
     return intervals
 
 
-def _read_mono_16k_float32(wav_path: Path) -> tuple[list[float], int]:
+def _read_mono_16k_float32(wav_path: Path, np) -> tuple[Iterable[object], int]:
     with wave.open(str(wav_path), "rb") as wav:
         channels = wav.getnchannels()
         sample_width = wav.getsampwidth()
         sample_rate = wav.getframerate()
         frame_count = wav.getnframes()
-        raw = wav.readframes(frame_count)
     if sample_width != 2:
         raise ValueError("Only 16-bit PCM WAV files are supported")
-    ints = struct.unpack(f"<{len(raw) // 2}h", raw)
-    mono: list[float] = []
-    if channels == 1:
-        mono = [sample / 32768.0 for sample in ints]
-    else:
-        for index in range(0, len(ints), channels):
-            mono.append(sum(ints[index:index + channels]) / channels / 32768.0)
-    duration_ms = int(len(mono) * 1000 / sample_rate) if sample_rate else 0
-    if sample_rate == SAMPLE_RATE:
-        return mono, duration_ms
-    return _resample_linear(mono, sample_rate, SAMPLE_RATE), duration_ms
+    duration_ms = int(frame_count * 1000 / sample_rate) if sample_rate else 0
 
+    def chunks() -> Iterable[object]:
+        source_offset = 0
+        next_target_index = 0
+        previous = None
+        with wave.open(str(wav_path), "rb") as wav:
+            while raw := wav.readframes(READ_FRAMES):
+                pcm = np.frombuffer(raw, dtype="<i2")
+                if channels > 1:
+                    pcm = pcm.reshape(-1, channels).mean(axis=1, dtype=np.float32)
+                mono = pcm.astype(np.float32, copy=False)
+                mono /= 32768.0
+                if sample_rate == SAMPLE_RATE:
+                    yield mono
+                    continue
 
-def _resample_linear(samples: list[float], source_rate: int, target_rate: int) -> list[float]:
-    if not samples or source_rate <= 0:
-        return []
-    target_count = max(1, int(len(samples) * target_rate / source_rate))
-    ratio = source_rate / target_rate
-    resampled: list[float] = []
-    for index in range(target_count):
-        source_pos = index * ratio
-        left = int(math.floor(source_pos))
-        right = min(left + 1, len(samples) - 1)
-        fraction = source_pos - left
-        resampled.append(samples[left] * (1.0 - fraction) + samples[right] * fraction)
-    return resampled
+                chunk_start = source_offset
+                source_offset += len(mono)
+                if previous is None:
+                    combined = mono
+                    combined_start = chunk_start
+                else:
+                    combined = np.concatenate([previous, mono])
+                    combined_start = chunk_start - 1
+
+                last_target_index = ((source_offset - 1) * SAMPLE_RATE) // sample_rate
+                if last_target_index >= next_target_index:
+                    target_indices = np.arange(next_target_index, last_target_index + 1, dtype=np.int64)
+                    positions = target_indices.astype(np.float64) * sample_rate / SAMPLE_RATE
+                    local_positions = positions - combined_start
+                    left = np.floor(local_positions).astype(np.int64)
+                    right = np.minimum(left + 1, len(combined) - 1)
+                    fractions = (local_positions - left).astype(np.float32)
+                    yield combined[left] * (1.0 - fractions) + combined[right] * fractions
+                    next_target_index = last_target_index + 1
+                previous = mono[-1:]
+
+    return chunks(), duration_ms
 
 
 def _safe_dim(dim: object) -> int:
@@ -271,27 +282,41 @@ def _run_model(session, samples, np) -> list[float]:
     probabilities: list[float] = []
     state = None
     context = np.zeros((1, 64), dtype=np.float32)
-    for start in range(0, len(samples), WINDOW_SAMPLES):
-        chunk = samples[start:start + WINDOW_SAMPLES]
-        if len(chunk) < WINDOW_SAMPLES:
-            chunk = np.pad(chunk, (0, WINDOW_SAMPLES - len(chunk)))
-        chunk = chunk.reshape(1, -1)
-        model_input = np.concatenate([context, chunk], axis=1)
-        inputs = {}
-        for name in input_names:
-            if name in {"input", "x"}:
-                inputs[name] = model_input
-            elif name == "sr":
-                inputs[name] = np.array(SAMPLE_RATE, dtype=np.int64)
-            elif name in {"state", "h", "c"}:
-                if state is None:
-                    shape = session.get_inputs()[input_names.index(name)].shape
-                    inputs[name] = np.zeros([_safe_dim(dim) for dim in shape], dtype=np.float32)
-                else:
-                    inputs[name] = state
-        outputs = session.run(None, inputs)
-        probabilities.append(float(np.asarray(outputs[0]).reshape(-1)[0]))
-        context = model_input[:, -64:]
-        if len(outputs) > 1:
-            state = outputs[1]
+    sample_chunks = (samples,) if isinstance(samples, np.ndarray) else samples
+    pending = np.empty(0, dtype=np.float32)
+    for sample_chunk in sample_chunks:
+        sample_chunk = np.asarray(sample_chunk, dtype=np.float32).reshape(-1)
+        if len(pending):
+            sample_chunk = np.concatenate([pending, sample_chunk])
+        complete_count = len(sample_chunk) - len(sample_chunk) % WINDOW_SAMPLES
+        for start in range(0, complete_count, WINDOW_SAMPLES):
+            chunk = sample_chunk[start:start + WINDOW_SAMPLES]
+            state, context = _run_model_window(session, input_names, chunk, state, context, probabilities, np)
+        pending = sample_chunk[complete_count:].copy()
+    if len(pending):
+        chunk = np.pad(pending, (0, WINDOW_SAMPLES - len(pending)))
+        _run_model_window(session, input_names, chunk, state, context, probabilities, np)
     return probabilities
+
+
+def _run_model_window(session, input_names, chunk, state, context, probabilities, np):
+    chunk = chunk.reshape(1, -1)
+    model_input = np.concatenate([context, chunk], axis=1)
+    inputs = {}
+    for name in input_names:
+        if name in {"input", "x"}:
+            inputs[name] = model_input
+        elif name == "sr":
+            inputs[name] = np.array(SAMPLE_RATE, dtype=np.int64)
+        elif name in {"state", "h", "c"}:
+            if state is None:
+                shape = session.get_inputs()[input_names.index(name)].shape
+                inputs[name] = np.zeros([_safe_dim(dim) for dim in shape], dtype=np.float32)
+            else:
+                inputs[name] = state
+    outputs = session.run(None, inputs)
+    probabilities.append(float(np.asarray(outputs[0]).reshape(-1)[0]))
+    context = model_input[:, -64:]
+    if len(outputs) > 1:
+        state = outputs[1]
+    return state, context
