@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from bisect import bisect_left
+import heapq
 import re
 from typing import Any
 
@@ -20,6 +22,8 @@ _CALCULUS_CONTEXT_TERMS = (
     "π",
     "with respect to",
 )
+
+_SEED_CANDIDATE_CHECK_LIMIT_FLOOR = 1_024
 
 
 def normalize_transcript_segments(
@@ -235,31 +239,10 @@ def _collapse_repeated_asr_loops(
             for index, word in enumerate(collapsed)
             if (token := _comparison_token(str(word.get("text") or word.get("word") or "")))
         ]
-        match: tuple[int, int, int] | None = None
-        for phrase_length in range(min_phrase_words, len(content) // 2 + 1):
-            for start in range(0, len(content) - (2 * phrase_length) + 1):
-                phrase = [token for _, token in content[start:start + phrase_length]]
-                next_phrase = [
-                    token
-                    for _, token in content[start + phrase_length:start + (2 * phrase_length)]
-                ]
-                if phrase != next_phrase:
-                    continue
-                copies = 2
-                while start + ((copies + 1) * phrase_length) <= len(content):
-                    candidate = [
-                        token
-                        for _, token in content[
-                            start + (copies * phrase_length):start + ((copies + 1) * phrase_length)
-                        ]
-                    ]
-                    if candidate != phrase:
-                        break
-                    copies += 1
-                match = (start, phrase_length, copies)
-                break
-            if match is not None:
-                break
+        match = _find_repeated_asr_loop(
+            [token for _, token in content],
+            min_phrase_words=min_phrase_words,
+        )
         if match is None:
             break
 
@@ -296,6 +279,289 @@ def _collapse_repeated_asr_loops(
             }
         )
     return collapsed, edits
+
+
+def _find_repeated_asr_loop(
+    tokens: list[str],
+    *,
+    min_phrase_words: int,
+) -> tuple[int, int, int] | None:
+    """Return the shortest, then earliest, immediately repeated phrase."""
+    token_count = len(tokens)
+    if min_phrase_words <= 0 or token_count < 2 * min_phrase_words:
+        return None
+
+    seed_positions: dict[tuple[str, ...], list[int]] = {}
+    last_seed_start = token_count - min_phrase_words
+    for start in range(last_seed_start + 1):
+        seed = tuple(tokens[start:start + min_phrase_words])
+        seed_positions.setdefault(seed, []).append(start)
+
+    token_ids: dict[str, int] = {}
+    prefix = [0]
+    powers = [1]
+    base = 1_000_003
+    mask = (1 << 64) - 1
+    for token in tokens:
+        token_id = token_ids.setdefault(token, len(token_ids) + 1)
+        prefix.append(((prefix[-1] * base) + token_id) & mask)
+        powers.append((powers[-1] * base) & mask)
+
+    def fingerprint(start: int, length: int) -> int:
+        return (prefix[start + length] - (prefix[start] * powers[length])) & mask
+
+    candidates: list[tuple[int, int, list[int], int, int]] = []
+    for positions in seed_positions.values():
+        if len(positions) < 2:
+            continue
+        for start_index, start in enumerate(positions[:-1]):
+            next_index = bisect_left(positions, start + min_phrase_words, lo=start_index + 1)
+            latest_second_start = (token_count + start) // 2
+            if next_index < len(positions) and positions[next_index] <= latest_second_start:
+                phrase_length = positions[next_index] - start
+                heapq.heappush(
+                    candidates,
+                    (phrase_length, start, positions, next_index, latest_second_start),
+                )
+
+    candidate_check_limit = max(_SEED_CANDIDATE_CHECK_LIMIT_FLOOR, token_count)
+    candidate_checks = 0
+    while candidates:
+        candidate_checks += 1
+        if candidate_checks > candidate_check_limit:
+            return _find_repeated_asr_loop_by_suffix_lcp(
+                tokens,
+                min_phrase_words=min_phrase_words,
+            )
+        phrase_length, start, positions, position_index, latest_second_start = heapq.heappop(candidates)
+        second_start = start + phrase_length
+        if (
+            fingerprint(start, phrase_length) == fingerprint(second_start, phrase_length)
+            and tokens[start:second_start] == tokens[second_start:second_start + phrase_length]
+        ):
+            copies = 2
+            while start + ((copies + 1) * phrase_length) <= token_count:
+                candidate_start = start + (copies * phrase_length)
+                if (
+                    fingerprint(start, phrase_length) != fingerprint(candidate_start, phrase_length)
+                    or tokens[start:second_start]
+                    != tokens[candidate_start:candidate_start + phrase_length]
+                ):
+                    break
+                copies += 1
+            return start, phrase_length, copies
+
+        next_index = position_index + 1
+        if next_index < len(positions) and positions[next_index] <= latest_second_start:
+            heapq.heappush(
+                candidates,
+                (positions[next_index] - start, start, positions, next_index, latest_second_start),
+            )
+    return None
+
+
+class _PositionTreapNode:
+    __slots__ = ("key", "left", "priority", "right")
+
+    def __init__(self, key: int) -> None:
+        self.key = key
+        self.priority = _position_priority(key)
+        self.left: _PositionTreapNode | None = None
+        self.right: _PositionTreapNode | None = None
+
+
+def _position_priority(key: int) -> int:
+    value = (key + 1 + 0x9E3779B97F4A7C15) & ((1 << 64) - 1)
+    value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & ((1 << 64) - 1)
+    value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & ((1 << 64) - 1)
+    return value ^ (value >> 31)
+
+
+def _treap_split(
+    root: _PositionTreapNode | None,
+    key: int,
+) -> tuple[_PositionTreapNode | None, _PositionTreapNode | None]:
+    if root is None:
+        return None, None
+    if root.key < key:
+        root.right, right = _treap_split(root.right, key)
+        return root, right
+    left, root.left = _treap_split(root.left, key)
+    return left, root
+
+
+def _treap_insert(
+    root: _PositionTreapNode | None,
+    node: _PositionTreapNode,
+) -> _PositionTreapNode:
+    if root is None:
+        return node
+    if node.priority < root.priority:
+        node.left, node.right = _treap_split(root, node.key)
+        return node
+    if node.key < root.key:
+        root.left = _treap_insert(root.left, node)
+    else:
+        root.right = _treap_insert(root.right, node)
+    return root
+
+
+def _treap_lower_bound(root: _PositionTreapNode | None, key: int) -> int | None:
+    result: int | None = None
+    while root is not None:
+        if root.key >= key:
+            result = root.key
+            root = root.left
+        else:
+            root = root.right
+    return result
+
+
+def _treap_predecessor(root: _PositionTreapNode | None, key: int) -> int | None:
+    result: int | None = None
+    while root is not None:
+        if root.key <= key:
+            result = root.key
+            root = root.right
+        else:
+            root = root.left
+    return result
+
+
+def _treap_keys(root: _PositionTreapNode | None) -> list[int]:
+    keys: list[int] = []
+    stack: list[_PositionTreapNode] = []
+    while root is not None or stack:
+        while root is not None:
+            stack.append(root)
+            root = root.left
+        root = stack.pop()
+        keys.append(root.key)
+        root = root.right
+    return keys
+
+
+def _find_repeated_asr_loop_by_suffix_lcp(
+    tokens: list[str],
+    *,
+    min_phrase_words: int,
+) -> tuple[int, int, int] | None:
+    """Find the exact shortest tandem repeat without enumerating seed pairs."""
+    token_count = len(tokens)
+    if min_phrase_words <= 0 or token_count < 2 * min_phrase_words:
+        return None
+
+    # Build suffix ranks and adjacent longest-common-prefix lengths. Suffixes
+    # sharing at least N tokens form connected components at LCP threshold N.
+    token_ids: dict[str, int] = {}
+    ranks = [token_ids.setdefault(token, len(token_ids)) for token in tokens]
+    suffixes = list(range(token_count))
+    width = 1
+    while width < token_count:
+        suffixes.sort(
+            key=lambda start: (
+                ranks[start],
+                ranks[start + width] if start + width < token_count else -1,
+            )
+        )
+        next_ranks = [0] * token_count
+        for index in range(1, token_count):
+            previous = suffixes[index - 1]
+            current = suffixes[index]
+            previous_key = (
+                ranks[previous],
+                ranks[previous + width] if previous + width < token_count else -1,
+            )
+            current_key = (
+                ranks[current],
+                ranks[current + width] if current + width < token_count else -1,
+            )
+            next_ranks[current] = next_ranks[previous] + (current_key != previous_key)
+        ranks = next_ranks
+        if ranks[suffixes[-1]] == token_count - 1:
+            break
+        width *= 2
+
+    suffix_rank = [0] * token_count
+    for rank, start in enumerate(suffixes):
+        suffix_rank[start] = rank
+    lcp = [0] * token_count
+    common = 0
+    for start in range(token_count):
+        rank = suffix_rank[start]
+        if rank == 0:
+            continue
+        previous = suffixes[rank - 1]
+        while (
+            start + common < token_count
+            and previous + common < token_count
+            and tokens[start + common] == tokens[previous + common]
+        ):
+            common += 1
+        lcp[rank] = common
+        common = max(0, common - 1)
+
+    # Merge those components from longest to shortest common prefix. A
+    # positional gap D is a tandem repeat exactly when D <= the component LCP.
+    parent = list(range(token_count))
+    sizes = [1] * token_count
+    position_trees: list[_PositionTreapNode | None] = [
+        _PositionTreapNode(start)
+        for start in suffixes
+    ]
+
+    def find(component: int) -> int:
+        while parent[component] != component:
+            parent[component] = parent[parent[component]]
+            component = parent[component]
+        return component
+
+    best: tuple[int, int] | None = None
+    edges = sorted(
+        (
+            (common_prefix, rank - 1, rank)
+            for rank, common_prefix in enumerate(lcp)
+            if rank > 0 and common_prefix >= min_phrase_words
+        ),
+        reverse=True,
+    )
+    for common_prefix, left_rank, right_rank in edges:
+        left_root = find(left_rank)
+        right_root = find(right_rank)
+        if left_root == right_root:
+            continue
+        if sizes[left_root] < sizes[right_root]:
+            left_root, right_root = right_root, left_root
+        large_tree = position_trees[left_root]
+        small_positions = _treap_keys(position_trees[right_root])
+        for position in small_positions:
+            after = _treap_lower_bound(large_tree, position + min_phrase_words)
+            before = _treap_predecessor(large_tree, position - min_phrase_words)
+            for other in (before, after):
+                if other is None:
+                    continue
+                phrase_length = abs(other - position)
+                if phrase_length <= common_prefix:
+                    candidate = (phrase_length, min(position, other))
+                    if best is None or candidate < best:
+                        best = candidate
+            large_tree = _treap_insert(large_tree, _PositionTreapNode(position))
+        parent[right_root] = left_root
+        sizes[left_root] += sizes[right_root]
+        position_trees[left_root] = large_tree
+        position_trees[right_root] = None
+
+    if best is None:
+        return None
+    phrase_length, start = best
+    phrase = tokens[start:start + phrase_length]
+    copies = 2
+    while (
+        start + ((copies + 1) * phrase_length) <= token_count
+        and tokens[start + (copies * phrase_length):start + ((copies + 1) * phrase_length)] == phrase
+    ):
+        copies += 1
+    return start, phrase_length, copies
 
 
 def _collapse_repeated_asr_loops_across_segments(
