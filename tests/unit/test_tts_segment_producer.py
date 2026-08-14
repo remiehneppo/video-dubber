@@ -106,6 +106,13 @@ class FakeLLM:
         response_name: str,
         response_description: str,
     ) -> dict[str, object]:
+        if response_name == "tts_equivalence_output":
+            return {
+                "equivalent": True,
+                "missing_facts": [],
+                "changed_facts": [],
+                "confidence": 0.99,
+            }
         assert "shorten Vietnamese dubbing text" in system_prompt
         assert "Preserve the original meaning" in system_prompt
         assert "formulas, symbols, numbers, units" in system_prompt
@@ -130,6 +137,18 @@ class SequenceLLM(FakeLLM):
 
     async def complete_structured_json(self, *args, **kwargs) -> dict[str, object]:
         self.response_text = self.responses[min(len(self.calls), len(self.responses) - 1)]
+        return await super().complete_structured_json(*args, **kwargs)
+
+
+class MeaningDroppingLLM(FakeLLM):
+    async def complete_structured_json(self, *args, **kwargs) -> dict[str, object]:
+        if kwargs.get("response_name") == "tts_equivalence_output":
+            return {
+                "equivalent": False,
+                "missing_facts": ["the number 42"],
+                "changed_facts": [],
+                "confidence": 0.99,
+            }
         return await super().complete_structured_json(*args, **kwargs)
 
 
@@ -449,7 +468,7 @@ def test_produce_provider_tts_segment_rephrases_audio_that_exceeds_max_speedup(t
     assert row["rephrase_attempts"] == 1
     assert row["source_text_chars"] == len("Đây là một câu tiếng Việt khá dài cần được rút gọn.")
     assert row["final_text_chars"] == len("Ngắn gọn.")
-    assert concurrency.calls == Counter({"tts": 2, "llm": 1})
+    assert concurrency.calls == Counter({"tts": 2, "llm": 2})
 
 
 def test_tts_rephrase_targets_cue_plus_borrowable_silence_window(tmp_path: Path) -> None:
@@ -820,3 +839,44 @@ def test_provider_tts_uses_trailing_silence_then_only_required_speedup(tmp_path:
     with wave.open(str(paths.root / row["audio_path"]), "rb") as wav:
         aligned_duration_ms = int(wav.getnframes() * 1000 / wav.getframerate())
     assert 7400 <= aligned_duration_ms <= 7440
+
+
+def test_nonempty_source_cue_cannot_generate_silence(tmp_path: Path) -> None:
+    paths = WorkspacePaths.create(tmp_path, "job_no_silence")
+    segment = {
+        "segment_id": "cue_1",
+        "start_ms": 0,
+        "end_ms": 1000,
+        "duration_ms": 1000,
+        "source_text": "This content must be spoken.",
+    }
+    providers = ProviderBundle(asr=None, llm=None, tts=FakeProviderTTS())
+
+    with pytest.raises(ValueError, match="tts_nonempty_source_cannot_be_silenced"):
+        asyncio.run(produce_provider_tts_segment(
+            paths=paths,
+            segment=segment,
+            text=" ",
+            provider_bundle=providers,
+            ffmpeg=FakeFFmpeg(),
+        ))
+
+
+def test_rephrase_missing_meaning_is_rejected_before_resynthesis(tmp_path: Path) -> None:
+    paths = WorkspacePaths.create(tmp_path, "job_rephrase_meaning")
+    segment = {"segment_id": "cue_1", "start_ms": 0, "end_ms": 1000, "duration_ms": 1000}
+    providers = ProviderBundle(
+        asr=None,
+        llm=MeaningDroppingLLM("Bản rút gọn."),
+        tts=SequenceProviderTTS([1800]),
+    )
+
+    with pytest.raises(ValueError, match="tts_rephrase_not_equivalent"):
+        asyncio.run(produce_provider_tts_segment(
+            paths=paths,
+            segment=segment,
+            text="Giữ đầy đủ 42 mẫu kỹ thuật.",
+            provider_bundle=providers,
+            ffmpeg=FakeFFmpeg(),
+            rephrase_attempts=2,
+        ))

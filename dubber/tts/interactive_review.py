@@ -17,6 +17,9 @@ MANUAL_TTS_ERROR_CODES = frozenset({
     "tts_rephrase_empty",
     "tts_duration_exceeds_max_speedup",
     "tts_rephrase_exceeds_char_limit",
+    "tts_rephrase_not_equivalent",
+    "tts_nonempty_source_cannot_be_silenced",
+    "tts_intra_sentence_gap_review_required",
 })
 
 
@@ -57,7 +60,7 @@ class TerminalTTSReviewHandler:
             raise RuntimeError("manual TTS review requires an interactive terminal")
         self._print_report(request)
         while True:
-            choice = self._prompt("[e]dit, [s]ilence, [f]ail, [q]uit: ").strip().lower()
+            choice = self._prompt("[e]dit, [r]etry, [o]accept overflow, [d]estructive omit, [f]ail, [q]uit: ").strip().lower()
             if choice == "e":
                 display_text = self._prompt_text(
                     "display_text",
@@ -68,13 +71,22 @@ class TerminalTTSReviewHandler:
                     str(request.cue.get("spoken_text") or request.cue.get("translated_text") or ""),
                 )
                 return TTSReviewDecision(action="edit", display_text=display_text, spoken_text=spoken_text)
-            if choice == "s":
-                return TTSReviewDecision(action="silence", display_text="", spoken_text="")
+            if choice == "r":
+                return TTSReviewDecision(action="retry")
+            if choice == "o":
+                return TTSReviewDecision(action="accept_overflow")
+            if choice == "d":
+                first = self._prompt(f"Type OMIT {request.cue_id}: ").strip()
+                second = self._prompt("Type YES DELETE SOURCE CONTENT: ").strip()
+                if first == f"OMIT {request.cue_id}" and second == "YES DELETE SOURCE CONTENT":
+                    return TTSReviewDecision(action="destructive_omit")
+                print("Destructive omission cancelled.", file=self.stdout)
+                continue
             if choice == "f":
                 return TTSReviewDecision(action="fail")
             if choice == "q":
                 return TTSReviewDecision(action="quit")
-            print("Choose e, s, f, or q.", file=self.stdout)
+            print("Choose e, r, o, d, f, or q.", file=self.stdout)
 
     def _print_report(self, request: TTSReviewRequest) -> None:
         cue = request.cue
@@ -212,11 +224,18 @@ def is_manual_tts_review_error(error: BaseException) -> bool:
     return any(code in text for code in MANUAL_TTS_ERROR_CODES)
 
 
-def load_tts_interactive_overrides(paths: WorkspacePaths) -> dict[str, dict[str, object]]:
+def load_tts_interactive_overrides(
+    paths: WorkspacePaths, *, expected_cue_set_checksum: str | None = None
+) -> dict[str, dict[str, object]]:
     path = paths.artifact_path(OVERRIDES_FILENAME)
     if not path.exists():
         return {}
     payload = read_json(path)
+    if (
+        expected_cue_set_checksum is not None
+        and payload.get("cue_set_checksum") != expected_cue_set_checksum
+    ):
+        return {}
     overrides = payload.get("overrides", {}) if isinstance(payload, dict) else {}
     if isinstance(overrides, dict):
         return {str(key): dict(value) for key, value in overrides.items() if isinstance(value, dict)}
@@ -236,8 +255,12 @@ def save_tts_interactive_override(
     action: str,
     display_text: str,
     spoken_text: str,
+    cue_set_checksum: str | None = None,
 ) -> None:
-    overrides = load_tts_interactive_overrides(paths)
+    overrides = load_tts_interactive_overrides(
+        paths,
+        expected_cue_set_checksum=cue_set_checksum,
+    )
     overrides[cue_id] = {
         "cue_id": cue_id,
         "action": action,
@@ -247,7 +270,11 @@ def save_tts_interactive_override(
     }
     write_json_atomic(
         paths.artifact_path(OVERRIDES_FILENAME),
-        {"schema_version": "1.0", "overrides": overrides},
+        {
+            "schema_version": "2.0",
+            "cue_set_checksum": cue_set_checksum,
+            "overrides": overrides,
+        },
     )
 
 
@@ -267,12 +294,12 @@ def _manual_review_hint(final_error: str) -> str:
     if "tts_duration_exceeds_max_speedup" in final_error:
         return (
             "audio is too long for this cue; choose edit and shorten spoken_text, "
-            "or choose silence/fail/quit after the checkpoint is saved"
+            "or explicitly accept overflow, retry, fail, or quit after the checkpoint is saved"
         )
     if "tts_semantic_quality_failed" in final_error:
-        return "ASR heard different content; choose edit to correct display_text/spoken_text or choose silence/fail/quit"
+        return "ASR heard different content; choose edit to correct display_text/spoken_text, retry, fail, or quit"
     if "tts_rephrase_empty" in final_error:
-        return "automatic shortening returned empty text; choose edit and provide a shorter spoken_text or choose silence/fail/quit"
+        return "automatic shortening returned empty text; choose edit and provide a shorter spoken_text, retry, fail, or quit"
     if "tts_rephrase_exceeds_char_limit" in final_error:
         max_chars = _error_int(final_error, "max_chars")
         actual_chars = _error_int(final_error, "actual_chars")
@@ -280,15 +307,17 @@ def _manual_review_hint(final_error: str) -> str:
             return (
                 f"automatic shortening is still too long; choose edit and shorten "
                 f"display_text/spoken_text to {max_chars} characters or fewer "
-                f"(currently {actual_chars} characters), or choose silence/fail/quit"
+                f"(currently {actual_chars} characters), or retry/fail/quit"
             )
         if max_chars is not None:
             return (
                 f"automatic shortening is still too long; choose edit and shorten "
                 f"display_text/spoken_text to {max_chars} characters or fewer, "
-                f"or choose silence/fail/quit"
+                f"or retry/fail/quit"
             )
-        return "automatic shortening is still too long; choose edit and shorten display_text/spoken_text or choose silence/fail/quit"
+        return "automatic shortening is still too long; choose edit and shorten display_text/spoken_text or retry/fail/quit"
+    if "tts_rephrase_not_equivalent" in final_error:
+        return "automatic shortening changed meaning; edit the text and recheck, retry, fail, or quit"
     return ""
 
 

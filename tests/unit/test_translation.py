@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from dubber.translation.block_builder import build_translation_blocks, build_translation_context_blocks
-from dubber.translation.validator import TranslationValidationError, validate_translations
+from dubber.translation.validator import TranslationValidationError, validate_semantic_unit, validate_translations
 
 
 def test_build_translation_blocks_uses_overlap_without_losing_segments() -> None:
@@ -171,3 +171,55 @@ def test_validate_translations_allows_empty_source_segments() -> None:
     )
 
     assert report.warning_count == 0
+
+
+def test_semantic_unit_validator_rejects_missing_number_and_code_identifier() -> None:
+    report = validate_semantic_unit(
+        {
+            "semantic_unit_id": "semantic_1",
+            "source_text": "Call env.reset with 42 samples.",
+            "risk_flags": [],
+            "boundary_confidence": 1.0,
+        },
+        {"segment_id": "semantic_1", "display_text": "Gọi môi trường với các mẫu."},
+        [],
+    )
+
+    assert report.valid is False
+    assert "missing_number:42" in report.errors
+    assert "missing_code:env.reset" in report.errors
+    assert report.gate_required is True
+
+
+def test_semantic_unit_validator_does_not_gate_timestamp_repair_alone() -> None:
+    report = validate_semantic_unit(
+        {
+            "semantic_unit_id": "semantic_1",
+            "source_text": "This is a complete ordinary sentence.",
+            "risk_flags": ["word_timestamp_repaired"],
+            "boundary_confidence": 1.0,
+            "duration_ms": 3000,
+        },
+        {"segment_id": "semantic_1", "display_text": "Đây là một câu thông thường hoàn chỉnh."},
+        [],
+    )
+
+    assert report.gate_required is False
+    assert report.risk_reasons == []
+
+
+def test_semantic_unit_validator_still_gates_sentence_split() -> None:
+    report = validate_semantic_unit(
+        {
+            "semantic_unit_id": "semantic_1",
+            "source_text": "A complete clause continues.",
+            "risk_flags": ["sentence_split_at_clause"],
+            "boundary_confidence": 0.9,
+            "duration_ms": 3000,
+        },
+        {"segment_id": "semantic_1", "display_text": "Một mệnh đề hoàn chỉnh vẫn tiếp tục."},
+        [],
+    )
+
+    assert report.gate_required is True
+    assert "sentence_split_at_clause" in report.risk_reasons

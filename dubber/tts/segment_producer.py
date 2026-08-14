@@ -15,7 +15,12 @@ from dubber.tts.audio_quality import TTSQualityReport, analyze_tts_wav, compact_
 from dubber.tts.clause_builder import build_tts_clauses
 from dubber.tts.duration_planner import plan_segment_duration
 from dubber.tts.mock import synthesize_silence_wav, synthesize_tone_wav
-from dubber.tts.rephrase import rephrase_tts_text
+from dubber.tts.rephrase import (
+    EquivalenceResult,
+    judge_tts_equivalence,
+    rephrase_preservation_errors,
+    rephrase_tts_text,
+)
 from dubber.tts.semantic import SemanticMetrics, compare_tts_transcript
 
 
@@ -97,6 +102,8 @@ async def produce_provider_tts_segment(
     semantic_max_cer: float = 0.25,
     semantic_min_token_recall: float = 0.85,
     semantic_retry_attempts: int = 3,
+    allow_timing_overflow: bool = False,
+    allow_destructive_omit: bool = False,
     concurrency: ProviderConcurrency | None = None,
 ) -> dict[str, Any]:
     segment_id = str(segment["segment_id"])
@@ -109,9 +116,14 @@ async def produce_provider_tts_segment(
         start_delay_ms=start_delay_ms,
     )
     if not text.strip():
+        if str(segment.get("source_text", "")).strip() and not allow_destructive_omit:
+            raise ValueError(f"{segment_id}: tts_nonempty_source_cannot_be_silenced")
+        original_text = str(
+            segment.get("spoken_text") or segment.get("translated_text") or text
+        ).strip()
         tts_duration_ms = int(segment["duration_ms"])
         synthesize_silence_wav(raw_audio_path, tts_duration_ms)
-        return _align_segment(
+        row = _align_segment(
             paths=paths,
             segment=segment,
             raw_audio_path=raw_audio_path,
@@ -120,12 +132,15 @@ async def produce_provider_tts_segment(
             synthesis_attempts=0,
             rephrase_attempts=0,
             final_text="",
-            source_text=text,
+            source_text=original_text,
             max_speedup_ratio=max_speedup_ratio,
             max_overflow_ms=overflow_budget_ms,
             start_delay_ms=start_delay_ms,
             semantic_metrics=compare_tts_transcript("", ""),
         )
+        if allow_destructive_omit:
+            row["manual_decision"] = "destructive_omit"
+        return row
 
     tts_voice = voice if voice != "default" else getattr(provider_bundle.tts, "voice", voice)
     source_text = text
@@ -136,6 +151,7 @@ async def produce_provider_tts_segment(
     provider_metadata: dict[str, Any] = {}
     last_report: TTSQualityReport | None = None
     semantic_metrics: SemanticMetrics | None = None
+    equivalence_result: EquivalenceResult | None = None
     waveform_failures = 0
     semantic_failures = 0
     orig_ms = int(segment["duration_ms"])
@@ -312,7 +328,30 @@ async def produce_provider_tts_segment(
                 max_overflow_ms=overflow_budget_ms,
                 start_delay_ms=start_delay_ms,
                 semantic_metrics=semantic_metrics,
+                equivalence_result=equivalence_result,
             )
+
+        if allow_timing_overflow:
+            row = _align_segment(
+                paths=paths,
+                segment=segment,
+                raw_audio_path=raw_audio_path,
+                tts_duration_ms=tts_duration_ms,
+                provider_metadata={**provider_metadata, "manual_accept_overflow": True},
+                quality_report=last_report,
+                quality_attempts=quality_attempts,
+                synthesis_attempts=synthesis_attempts,
+                rephrase_attempts=rephrase_count,
+                final_text=current_text,
+                source_text=source_text,
+                max_speedup_ratio=max_speedup_ratio,
+                max_overflow_ms=max(0, tts_duration_ms - orig_ms),
+                start_delay_ms=start_delay_ms,
+                semantic_metrics=semantic_metrics,
+                equivalence_result=equivalence_result,
+            )
+            row["manual_decision"] = "accept_overflow"
+            return row
 
         if rephrase_count >= rephrase_attempts:
             error = (
@@ -387,6 +426,41 @@ async def produce_provider_tts_segment(
                     final_error=error,
                 )
                 raise ValueError(error)
+            preservation_errors = rephrase_preservation_errors(source_text, rephrased_text)
+            if preservation_errors:
+                if rephrase_count < rephrase_attempts:
+                    continue
+                error = f"{segment_id}: tts_rephrase_not_equivalent " + "; ".join(preservation_errors)
+                _write_quality_trace(
+                    paths, segment_id, rephrased_text, quality_attempts,
+                    status="failed", final_error=error,
+                )
+                raise ValueError(error)
+            async def judge_equivalence() -> EquivalenceResult:
+                return await judge_tts_equivalence(
+                    provider_bundle.llm,
+                    original_text=source_text,
+                    candidate_text=rephrased_text,
+                    segment_id=segment_id,
+                )
+
+            equivalence_result = await (
+                judge_equivalence() if concurrency is None else concurrency.run_llm(judge_equivalence)
+            )
+            if not equivalence_result.accepted:
+                if rephrase_count < rephrase_attempts:
+                    continue
+                error = (
+                    f"{segment_id}: tts_rephrase_not_equivalent "
+                    f"confidence={equivalence_result.confidence:.3f} "
+                    f"missing_facts={equivalence_result.missing_facts} "
+                    f"changed_facts={equivalence_result.changed_facts}"
+                )
+                _write_quality_trace(
+                    paths, segment_id, rephrased_text, quality_attempts,
+                    status="failed", final_error=error,
+                )
+                raise ValueError(error)
             if len(rephrased_text) <= max_chars:
                 current_text = rephrased_text
                 break
@@ -428,6 +502,7 @@ def _align_segment(
     max_overflow_ms: int = 0,
     start_delay_ms: int = 0,
     semantic_metrics: SemanticMetrics | None = None,
+    equivalence_result: EquivalenceResult | None = None,
 ) -> dict[str, Any]:
     segment_id = str(segment["segment_id"])
     orig_ms = int(segment["duration_ms"])
@@ -480,9 +555,14 @@ def _align_segment(
         row["final_text"] = final_text
         row["final_text_chars"] = len(final_text)
     if source_text is not None:
+        row["original_text"] = source_text
         row["source_text_chars"] = len(source_text)
     if semantic_metrics is not None:
         row["semantic_metrics"] = semantic_metrics.to_dict()
+    if equivalence_result is not None:
+        row["equivalence_result"] = equivalence_result.to_dict()
+    if final_text is not None and source_text is not None:
+        row["compression_ratio"] = len(final_text) / max(1, len(source_text))
     return row
 
 

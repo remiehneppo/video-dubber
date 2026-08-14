@@ -36,3 +36,29 @@ def test_segment_checkpoint_store_rejects_unknown_segment_id(tmp_path: Path) -> 
         assert "Unknown segment_id" in str(exc)
     else:
         raise AssertionError("Expected unknown segment_id to raise")
+
+
+def test_segment_checkpoint_store_invalidates_changed_semantic_plan(tmp_path: Path) -> None:
+    path = tmp_path / "translation_segments.json"
+    store = SegmentCheckpointStore.create(
+        path,
+        stage="translation",
+        segment_ids=["semantic_1"],
+        planner_version="sentence-first-v2",
+        input_checksum="input-a",
+        semantic_unit_checksum="units-a",
+    )
+    store.mark("semantic_1", StageStatus.COMPLETED)
+    store.save()
+
+    reloaded = SegmentCheckpointStore.load_or_create(
+        path,
+        stage="translation",
+        segment_ids=["semantic_1"],
+        planner_version="sentence-first-v2",
+        input_checksum="input-a",
+        semantic_unit_checksum="units-b",
+    )
+
+    assert reloaded.segments["semantic_1"].status == StageStatus.PENDING
+    assert reloaded.semantic_unit_checksum == "units-b"

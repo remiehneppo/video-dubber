@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TTS manifest v2",
+  "type": "object",
+  "required": ["schema_version", "planner_version", "input_checksum", "cue_set_checksum", "segments"],
+  "properties": {
+    "schema_version": {"const": "2.0"},
+    "planner_version": {"type": "string"},
+    "input_checksum": {"type": "string"},
+    "cue_set_checksum": {"type": "string"},
+    "segments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["segment_id", "original_text", "final_text", "compression_ratio", "semantic_metrics"],
+        "properties": {
+          "segment_id": {"type": "string"},
+          "original_text": {"type": "string"},
+          "final_text": {"type": "string"},
+          "compression_ratio": {"type": "number", "minimum": 0},
+          "equivalence_result": {"type": "object"},
+          "manual_decision": {"type": "string"},
+          "semantic_metrics": {"type": "object"}
+        }
+      }
+    }
+  }
+}

@@ -66,7 +66,6 @@ def test_load_config_applies_defaults_and_env_placeholders(tmp_path: Path, monke
                 "  max_internal_silence_ms: 2000",
                 "  clipping_peak_threshold: 32700",
                 "  max_clipped_sample_ratio: 0.002",
-                "  clause_pause_threshold_ms: 850",
                 "  max_overflow_ms: 4200",
                 "  overflow_reserve_ms: 180",
                 "  start_delay_ms: 25",
@@ -125,7 +124,6 @@ def test_load_config_applies_defaults_and_env_placeholders(tmp_path: Path, monke
     assert config.tts_service.max_internal_silence_ms == 2000
     assert config.tts_service.clipping_peak_threshold == 32700
     assert config.tts_service.max_clipped_sample_ratio == 0.002
-    assert config.tts_service.clause_pause_threshold_ms == 850
     assert config.tts_service.max_overflow_ms == 4200
     assert config.tts_service.overflow_reserve_ms == 180
     assert config.tts_service.start_delay_ms == 25
@@ -161,6 +159,33 @@ def test_load_config_defaults_tts_semantic_validation_enabled(tmp_path: Path) ->
     config = load_config(config_file)
 
     assert config.tts_service.semantic_validation_enabled is True
+
+
+def test_load_config_rejects_invalid_sentence_first_duration_order(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "dubbing_cues:\n  min_duration_ms: 5000\n  target_duration_ms: 4000\n  max_duration_ms: 12000\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="0 < min <= target <= max"):
+        load_config(config_file)
+
+
+def test_load_config_rejects_more_than_two_rephrases(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("tts_service:\n  rephrase_attempts: 3\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="rephrase_attempts must be between 0 and 2"):
+        load_config(config_file)
+
+
+def test_load_config_rejects_legacy_tts_clause_split_key(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("tts_service:\n  clause_pause_threshold_ms: 500\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="sentence-first cues define semantic boundaries"):
+        load_config(config_file)
 
 
 def test_load_config_applies_asr_driven_segmentation_settings(tmp_path: Path) -> None:
@@ -219,13 +244,12 @@ def test_load_config_rejects_unsupported_vad_mode(tmp_path: Path) -> None:
         load_config(config_file)
 
 
-def test_load_config_does_not_expose_removed_vad_max_chunk_field(tmp_path: Path) -> None:
+def test_load_config_rejects_removed_vad_max_chunk_field(tmp_path: Path) -> None:
     config_file = tmp_path / "config.yaml"
     config_file.write_text("vad:\n  max_vad_chunk_ms: 25000\n", encoding="utf-8")
 
-    config = load_config(config_file)
-
-    assert not hasattr(config.vad, "max_vad_chunk_ms")
+    with pytest.raises(ValueError, match="Unsupported vad config keys: max_vad_chunk_ms"):
+        load_config(config_file)
 
 
 @pytest.mark.parametrize("name,value", [("max_parallel_jobs", 0), ("asr_concurrency", -1), ("llm_concurrency", 1.5), ("tts_concurrency", True)])
@@ -317,7 +341,7 @@ def test_config_example_loads_provider_sections(monkeypatch: pytest.MonkeyPatch)
     assert config.tts_service.voice == "nova"
     assert config.tts_service.quality_retry_attempts == 3
     assert config.tts_service.rephrase_attempts == 2
-    assert config.tts_service.max_speedup_ratio == 1.3
+    assert config.tts_service.max_speedup_ratio == 1.2
     assert config.subtitles.enabled is False
     assert config.subtitles.mode == "burn_in"
     assert config.subtitles.background_opacity == 0.5

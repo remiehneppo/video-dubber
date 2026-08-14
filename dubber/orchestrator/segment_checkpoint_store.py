@@ -41,30 +41,64 @@ class SegmentCheckpoint:
 
 
 class SegmentCheckpointStore:
-    def __init__(self, path: Path, stage: str, segments: dict[str, SegmentCheckpoint]) -> None:
+    def __init__(
+        self,
+        path: Path,
+        stage: str,
+        segments: dict[str, SegmentCheckpoint],
+        *,
+        planner_version: str | None = None,
+        input_checksum: str | None = None,
+        semantic_unit_checksum: str | None = None,
+    ) -> None:
         self.path = path
         self.stage = stage
         self.segments = segments
+        self.planner_version = planner_version
+        self.input_checksum = input_checksum
+        self.semantic_unit_checksum = semantic_unit_checksum
 
     @classmethod
-    def create(cls, path: Path, *, stage: str, segment_ids: list[str]) -> SegmentCheckpointStore:
+    def create(
+        cls, path: Path, *, stage: str, segment_ids: list[str],
+        planner_version: str | None = None, input_checksum: str | None = None,
+        semantic_unit_checksum: str | None = None,
+    ) -> SegmentCheckpointStore:
         return cls(
             path=path,
             stage=stage,
             segments={
                 segment_id: SegmentCheckpoint(segment_id=segment_id, status=StageStatus.PENDING)
                 for segment_id in segment_ids
-            },
+            }, planner_version=planner_version, input_checksum=input_checksum,
+            semantic_unit_checksum=semantic_unit_checksum,
         )
 
     @classmethod
-    def load_or_create(cls, path: Path, *, stage: str, segment_ids: list[str]) -> SegmentCheckpointStore:
+    def load_or_create(
+        cls, path: Path, *, stage: str, segment_ids: list[str],
+        planner_version: str | None = None, input_checksum: str | None = None,
+        semantic_unit_checksum: str | None = None,
+    ) -> SegmentCheckpointStore:
         """Load compatible progress and add/remove units to match the current input."""
         if not path.exists():
-            return cls.create(path, stage=stage, segment_ids=segment_ids)
+            return cls.create(
+                path, stage=stage, segment_ids=segment_ids, planner_version=planner_version,
+                input_checksum=input_checksum, semantic_unit_checksum=semantic_unit_checksum,
+            )
         existing = cls.load(path)
-        if existing.stage != stage:
-            return cls.create(path, stage=stage, segment_ids=segment_ids)
+        expected_metadata = (planner_version, input_checksum, semantic_unit_checksum)
+        existing_metadata = (
+            existing.planner_version, existing.input_checksum, existing.semantic_unit_checksum,
+        )
+        if existing.stage != stage or (
+            any(value is not None for value in expected_metadata)
+            and existing_metadata != expected_metadata
+        ):
+            return cls.create(
+                path, stage=stage, segment_ids=segment_ids, planner_version=planner_version,
+                input_checksum=input_checksum, semantic_unit_checksum=semantic_unit_checksum,
+            )
         return cls(
             path=path,
             stage=stage,
@@ -74,7 +108,8 @@ class SegmentCheckpointStore:
                     SegmentCheckpoint(segment_id=segment_id, status=StageStatus.PENDING),
                 )
                 for segment_id in segment_ids
-            },
+            }, planner_version=planner_version, input_checksum=input_checksum,
+            semantic_unit_checksum=semantic_unit_checksum,
         )
 
     def invalidate_missing_artifacts(self, root: Path) -> None:
@@ -102,6 +137,12 @@ class SegmentCheckpointStore:
                 str(item["segment_id"]): SegmentCheckpoint.from_dict(item)
                 for item in data.get("segments", [])
             },
+            planner_version=str(data["planner_version"]) if data.get("planner_version") is not None else None,
+            input_checksum=str(data["input_checksum"]) if data.get("input_checksum") is not None else None,
+            semantic_unit_checksum=(
+                str(data["semantic_unit_checksum"])
+                if data.get("semantic_unit_checksum") is not None else None
+            ),
         )
 
     @property
@@ -146,8 +187,11 @@ class SegmentCheckpointStore:
         write_json_atomic(
             self.path,
             {
-                "schema_version": "1.0",
+                "schema_version": "2.0",
                 "stage": self.stage,
+                "planner_version": self.planner_version,
+                "input_checksum": self.input_checksum,
+                "semantic_unit_checksum": self.semantic_unit_checksum,
                 "done": self.done_count,
                 "total": self.total_count,
                 "segments": [segment.to_dict() for segment in self.segments.values()],

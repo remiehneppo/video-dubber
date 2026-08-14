@@ -42,7 +42,7 @@ def build_speech_timeline(
         source_timing_quality = "cue_fallback"
     return {
         "schema_version": "1.0",
-        "source": "dubbing_cues.v2",
+        "source": "dubbing_cues.v3",
         "guard_ms": guard_ms,
         "total_duration_ms": total_duration_ms,
         "speech_intervals": speech_intervals,

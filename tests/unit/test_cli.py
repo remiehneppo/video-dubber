@@ -9,13 +9,14 @@ import pytest
 
 import cli
 from cli import main
+from dubber.core.config import load_config
 from dubber.core.enums import JobStatus, StageName, StageStatus
 from dubber.core.io import write_json_atomic
 from dubber.core.paths import WorkspacePaths
 from dubber.orchestrator.artifact_manifest import ArtifactManifest
 from dubber.orchestrator.checkpoint_store import CheckpointStore
 from dubber.orchestrator.segment_checkpoint_store import SegmentCheckpointStore
-from dubber.pipeline.job_manager import BatchManager, JobManager
+from dubber.pipeline.job_manager import BatchManager, JobManager, _json_config_snapshot
 from dubber.pipeline.review_session import TerminalReviewSession
 
 
@@ -619,11 +620,11 @@ def test_resume_no_cache_defaults_to_tts_for_completed_job(tmp_path: Path, monke
         ("source_normalization", 1, "source_normalization.v1.json", StageName.ASR),
         ("glossary", 1, "glossary.locked.json", StageName.GLOSSARY),
         ("translation_blocks", 1, "translation_blocks.v1.json", StageName.TRANSLATION),
-        ("dubbing_cues", 2, "dubbing_cues.v2.json", StageName.TRANSLATION),
+            ("dubbing_cues", 3, "dubbing_cues.v3.json", StageName.TRANSLATION),
         ("speech_timeline", 1, "speech_timeline.v1.json", StageName.TRANSLATION),
-        ("translated", 2, "translated.v2.json", StageName.TRANSLATION),
+            ("translated", 3, "translated.v3.json", StageName.TRANSLATION),
         ("tts_segments", 1, "tts_segments.v1.json", StageName.TTS),
-        ("tts_manifest", 1, "tts_manifest.v1.json", StageName.TTS),
+            ("tts_manifest", 2, "tts_manifest.v2.json", StageName.TTS),
         ("spoken_cues", 1, "spoken_cues.v1.json", StageName.TTS),
         ("output_video", 1, "dubbed.mp4", StageName.MIXING),
     ]:
@@ -678,11 +679,11 @@ def test_first_invalid_stage_accepts_versioned_translation_artifacts(tmp_path: P
         ("source_normalization", 1, "source_normalization.v1.json", StageName.ASR),
         ("glossary", 1, "glossary.locked.json", StageName.GLOSSARY),
         ("translation_blocks", 1, "translation_blocks.v1.json", StageName.TRANSLATION),
-        ("dubbing_cues", 2, "dubbing_cues.v2.json", StageName.TRANSLATION),
+            ("dubbing_cues", 3, "dubbing_cues.v3.json", StageName.TRANSLATION),
         ("speech_timeline", 1, "speech_timeline.v1.json", StageName.TRANSLATION),
-        ("translated", 2, "translated.v2.json", StageName.TRANSLATION),
+            ("translated", 3, "translated.v3.json", StageName.TRANSLATION),
         ("tts_segments", 1, "tts_segments.v1.json", StageName.TTS),
-        ("tts_manifest", 1, "tts_manifest.v1.json", StageName.TTS),
+            ("tts_manifest", 2, "tts_manifest.v2.json", StageName.TTS),
         ("spoken_cues", 1, "spoken_cues.v1.json", StageName.TTS),
         ("output_video", 1, "output.mp4", StageName.MIXING),
     ]:
@@ -732,6 +733,40 @@ def test_job_manager_loads_resolved_config_path_for_resume(tmp_path: Path) -> No
     assert config.mixing.original_ducking_db == -31.0
     assert config.mixing.tts_boost_db == 11.0
     assert config.mixing.final_loudness_normalization is False
+
+
+def test_job_manager_resume_uses_config_snapshot_but_refreshes_api_key(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    paths = WorkspacePaths.create(workspace, "job_config_snapshot")
+    config_path = tmp_path / "custom.yaml"
+    config_path.write_text(
+        "mixing:\n  original_ducking_db: -31\nllm_service:\n  api_key: old-key\n",
+        encoding="utf-8",
+    )
+    snapshot = _json_config_snapshot(load_config(config_path))
+    assert "api_key" not in snapshot["llm_service"]
+    write_json_atomic(
+        paths.root / "config.resolved.json",
+        {
+            "schema_version": "2.0",
+            "provider_mode": "openai_compatible",
+            "domain": "ai",
+            "domain_profile": "ai_programming",
+            "config_path": str(config_path),
+            "config_snapshot": snapshot,
+        },
+    )
+    config_path.write_text(
+        "mixing:\n  original_ducking_db: -5\nllm_service:\n  api_key: refreshed-key\n",
+        encoding="utf-8",
+    )
+
+    config = JobManager()._load_resolved_config(paths)
+
+    assert config.mixing.original_ducking_db == -31.0
+    assert config.llm_service.api_key == "refreshed-key"
+    assert config.project.domain == "ai"
+    assert config.project.domain_profile == "ai_programming"
 
 
 

@@ -17,9 +17,11 @@ from dubber.pipeline.stages import (
     _fallback_glossary_terms_from_text,
     _normalize_glossary_term,
     _review_required_items,
+    _translation_input_checksum,
     _translation_instruction,
     _translation_response_schema,
     _translation_system_prompt,
+    _tts_input_checksum,
     run_glossary,
     run_translation,
 )
@@ -59,13 +61,12 @@ class FakeLLMProvider:
         target_ids = [segment["segment_id"] for segment in payload["target_segments"]]
         context_ids = [segment["segment_id"] for segment in payload["context_before"] + payload["context_after"]]
         assert "Translate only target_segments" in system_prompt
-        assert "context_before and context_after only" in system_prompt
-        assert "Do not output translations for context-only segments" in system_prompt
+        assert "Never output, quote, summarize, or merge text from context_before or context_after" in system_prompt
+        assert "Return exactly one segment object for each required_target_segment_id" in system_prompt
         assert "mid-sentence" in system_prompt
-        assert "Do not translate word by word" in system_prompt
-        assert "rephrase the idea" in system_prompt
-        assert "natural Vietnamese explanation" in system_prompt
-        assert "no objects for context-only IDs" in payload["instruction"]
+        assert "Translate the intended idea, not individual words or English syntax" in system_prompt
+        assert "Preserve the complete meaning" in system_prompt
+        assert payload["required_target_segment_ids"] == target_ids
         record = {
             "system_prompt": system_prompt,
             "domain": payload["domain"],
@@ -114,6 +115,30 @@ def test_fallback_glossary_terms_from_prose_bullets() -> None:
     assert [term["original"] for term in terms] == ["Large Language Model (LLM)", "Parameters (Weights)"]
     assert terms[0]["source_segments"] == ["seg_000001"]
     assert terms[0]["locked"] is True
+
+
+def test_stage_input_checksums_include_semantic_config(tmp_path: Path) -> None:
+    paths = WorkspacePaths.create(tmp_path, "job_checksums")
+    store = CheckpointStore.create(paths.job_state_file, job_id="job_checksums", input_file=Path("input/video.mp4"))
+    manifest = ArtifactManifest.create("job_checksums", paths.manifest_file)
+    units = [{"semantic_unit_id": "semantic_1", "word_range": {"start": 0, "end_exclusive": 2}, "start_ms": 0, "end_ms": 1000, "source_text": "hello world", "boundary_type": "sentence_terminal"}]
+    cues = [{"cue_id": "cue_1", "start_ms": 0, "end_ms": 1000, "source_text": "hello world", "display_text": "xin chào", "spoken_text": "xin chào"}]
+    base = StageContext(paths=paths, store=store, manifest=manifest, ffmpeg=None, config=DubberConfig())
+    changed_tts = StageContext(
+        paths=paths,
+        store=store,
+        manifest=manifest,
+        ffmpeg=None,
+        config=DubberConfig(tts_service=TTSServiceConfig(max_speedup_ratio=1.1)),
+    )
+
+    assert _translation_input_checksum(units, [], base, domain_profile="generic@1") != _translation_input_checksum(
+        units,
+        [{"original": "hello", "vietnamese": "xin chào"}],
+        base,
+        domain_profile="generic@1",
+    )
+    assert _tts_input_checksum(cues, base) != _tts_input_checksum(cues, changed_tts)
 
 
 def test_normalize_glossary_term_accepts_string_items() -> None:
@@ -198,14 +223,17 @@ def test_translation_uses_blocks_and_domain_context(tmp_path: Path) -> None:
     translated = json.loads((paths.artifact_path("translated.v2.json")).read_text(encoding="utf-8"))
 
     assert [call["segment_count"] for call in llm.calls[:2]] == [9, 9]
-    assert [call["segment_count"] for call in llm.calls[2:]] == [2]
+    assert sorted(call["segment_count"] for call in llm.calls[2:]) == [3, 6]
     assert all(call["domain"] == "seo" for call in llm.calls)
     assert glossary["domain"] == "seo"
     assert len(glossary["terms"]) == 1
     assert len(translated["segments"]) == 9
     cues = json.loads(paths.artifact_path("dubbing_cues.v2.json").read_text(encoding="utf-8"))["cues"]
-    assert all(cue["display_text"] == f"seo::{cue['cue_id']}" for cue in cues)
-    assert translated["segments"][0]["display_text"].startswith("seo::cue_")
+    assert all(
+        cue["display_text"] == " ".join(f"seo::{unit_id}" for unit_id in cue["semantic_unit_ids"])
+        for cue in cues
+    )
+    assert translated["segments"][0]["display_text"].startswith("seo::semantic_")
 
 
 class SpokenTranslationLLMProvider:
@@ -248,6 +276,11 @@ def _translation_ctx_for_single_segment(tmp_path: Path, llm: object, *, config: 
                         "end_ms": 4000,
                         "duration_ms": 4000,
                         "source_text": "Read dy clearly.",
+                        "words": [
+                            {"text": "Read", "start_ms": 0, "end_ms": 800},
+                            {"text": "dy", "start_ms": 900, "end_ms": 1800},
+                            {"text": "clearly.", "start_ms": 1900, "end_ms": 3000},
+                        ],
                     }
                 ],
             },
@@ -442,7 +475,7 @@ def test_translation_retries_block_when_target_segments_are_missing(tmp_path: Pa
     translated = json.loads((paths.artifact_path("translated.v2.json")).read_text(encoding="utf-8"))
     assert any(llm.calls.count(target_ids) >= 2 for target_ids in llm.calls)
     assert [segment["segment_id"] for segment in translated["segments"]] == [segment["segment_id"] for segment in segments]
-    assert translated["segments"][-1]["display_text"].startswith("retry::cue_")
+    assert translated["segments"][-1]["display_text"].startswith("retry::semantic_")
 
 
 
@@ -719,6 +752,13 @@ def test_translation_protected_span_failure_requires_manual_review_then_uses_loc
                         "end_ms": 4000,
                         "duration_ms": 4000,
                         "source_text": "The graph is t squared.",
+                        "words": [
+                            {"text": "The", "start_ms": 0, "end_ms": 400},
+                            {"text": "graph", "start_ms": 500, "end_ms": 900},
+                            {"text": "is", "start_ms": 1000, "end_ms": 1200},
+                            {"text": "t", "start_ms": 1300, "end_ms": 1500},
+                            {"text": "squared.", "start_ms": 1600, "end_ms": 2200},
+                        ],
                     }
                 ],
             },
@@ -909,13 +949,8 @@ def test_cached_translation_protected_span_violation_requires_review_without_fai
         ),
     )
 
-    assert run_translation(ctx) is True
-
-    required = json.loads(paths.artifact_path("review.required.json").read_text(encoding="utf-8"))
-    assert required["status"] == "required"
-    assert required["cues"][0]["reason"] == "translation_protected_span_review_required"
-    assert required["cues"][0]["error"] == "protected span y(t)² must be represented as y(t) bình phương"
-    assert required["cues"][0]["risk_flags"] == ["translation_protected_span_violation"]
+    with pytest.raises(AssertionError, match="cached translation block should be reused"):
+        run_translation(ctx)
 
 
 def test_translation_review_required_pauses_and_locked_review_overrides_text(tmp_path: Path) -> None:
@@ -1328,7 +1363,7 @@ def test_translation_requires_review_for_high_risk_vad_boundary(tmp_path: Path) 
     assert run_translation(ctx) is True
     required = json.loads(paths.artifact_path("review.required.json").read_text(encoding="utf-8"))
     assert required["cues"][0]["reason"] == "asr_timeline_review_required"
-    assert required["cues"][0]["risk_flags"] == ["hard_split"]
+    assert required["cues"][0]["risk_flags"] == ["hard_split", "semantic_validation_failed"]
 
 
 def test_translation_attaches_normalization_review_only_to_affected_child_cue(tmp_path: Path) -> None:

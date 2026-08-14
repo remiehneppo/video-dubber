@@ -79,7 +79,7 @@ def test_run_mock_vertical_slice_creates_output_video(tmp_path: Path, capsys) ->
     assert translated["schema_version"] == "2.0"
     assert "protected_spans" in translated["segments"][0]
     speech_timeline = json.loads((job_dir / "artifacts" / "speech_timeline.v1.json").read_text(encoding="utf-8"))
-    assert speech_timeline["source"] == "dubbing_cues.v2"
+    assert speech_timeline["source"] == "dubbing_cues.v3"
     assert speech_timeline["speech_intervals"]
     assert "silence_intervals" in speech_timeline
     assert speech_timeline["total_duration_ms"] == 1000

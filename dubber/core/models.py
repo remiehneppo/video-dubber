@@ -101,9 +101,13 @@ class SourceNormalizationConfig:
 
 @dataclass(frozen=True)
 class DubbingCueConfig:
-    target_duration_ms: int = 4_000
-    min_duration_ms: int = 1_500
-    max_duration_ms: int = 6_000
+    target_duration_ms: int = 8_000
+    min_duration_ms: int = 2_500
+    max_duration_ms: int = 12_000
+
+    def __post_init__(self) -> None:
+        if not 0 < self.min_duration_ms <= self.target_duration_ms <= self.max_duration_ms:
+            raise ValueError("dubbing_cues durations must satisfy 0 < min <= target <= max")
 
 
 @dataclass(frozen=True)
@@ -157,14 +161,13 @@ class TTSServiceConfig:
     voice: str = "nova"
     quality_retry_attempts: int = 3
     rephrase_attempts: int = 2
-    max_speedup_ratio: float = 1.3
+    max_speedup_ratio: float = 1.2
     min_rms: float = 500
     silence_rms_threshold: int = 120
     max_edge_silence_ms: int = 1200
     max_internal_silence_ms: int = 2500
     clipping_peak_threshold: int = 32760
     max_clipped_sample_ratio: float = 0.001
-    clause_pause_threshold_ms: int = 700
     max_overflow_ms: int = 6_000
     overflow_reserve_ms: int = 120
     start_delay_ms: int = 0
@@ -173,6 +176,16 @@ class TTSServiceConfig:
     semantic_max_cer: float = 0.25
     semantic_min_token_recall: float = 0.85
     semantic_retry_attempts: int = 3
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.rephrase_attempts <= 2:
+            raise ValueError("tts_service.rephrase_attempts must be between 0 and 2")
+        if self.max_speedup_ratio < 1.0:
+            raise ValueError("tts_service.max_speedup_ratio must be >= 1.0")
+        if not 0.0 <= self.semantic_max_cer <= 1.0:
+            raise ValueError("tts_service.semantic_max_cer must be between 0.0 and 1.0")
+        if not 0.0 <= self.semantic_min_token_recall <= 1.0:
+            raise ValueError("tts_service.semantic_min_token_recall must be between 0.0 and 1.0")
 
 
 @dataclass(frozen=True)

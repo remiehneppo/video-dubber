@@ -31,7 +31,7 @@ def test_cue_planner_builds_stable_three_to_six_second_cues_at_natural_boundarie
     assert any(cue["source_text"].endswith(".") for cue in first[:-1])
 
 
-def test_cue_planner_rebalances_a_short_tail_without_exceeding_maximum() -> None:
+def test_cue_planner_requires_review_instead_of_forcing_a_non_clause_split() -> None:
     words = [
         {"text": f"word{index}", "start_ms": index * 500, "end_ms": index * 500 + 300}
         for index in range(13)
@@ -45,10 +45,12 @@ def test_cue_planner_rebalances_a_short_tail_without_exceeding_maximum() -> None
         "words": words,
     }])
 
-    assert all(1500 <= cue["duration_ms"] <= 6000 for cue in cues)
+    assert len(cues) == 1
+    assert cues[0]["duration_ms"] > 6000
+    assert "semantic_boundary_review_required" in cues[0]["risk_flags"]
 
 
-def test_cue_planner_merges_short_middle_cue_when_safe_without_exceeding_maximum() -> None:
+def test_cue_planner_keeps_short_middle_sentence_intact_and_flags_timing_conflict() -> None:
     words = [
         {"text": "a.", "start_ms": 0, "end_ms": 1500},
         {"text": "b", "start_ms": 2000, "end_ms": 2300},
@@ -72,7 +74,11 @@ def test_cue_planner_merges_short_middle_cue_when_safe_without_exceeding_maximum
         max_duration_ms=3000,
     )
 
-    assert all(1200 <= cue["duration_ms"] <= 3000 for cue in cues)
+    assert all(cue["duration_ms"] >= 1200 for cue in cues)
+    assert any(
+        cue["duration_ms"] > 3000 and "semantic_boundary_review_required" in cue["risk_flags"]
+        for cue in cues
+    )
     assert not any(cue["source_text"] == "b" for cue in cues)
     assert any(" b" in str(cue["source_text"]) or str(cue["source_text"]).startswith("b ") for cue in cues)
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict, dataclass
+import re
 from typing import Any
 
 
@@ -12,6 +14,48 @@ _REPHRASE_SCHEMA: dict[str, Any] = {
     },
     "required": ["text"],
 }
+
+_EQUIVALENCE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "equivalent": {"type": "boolean"},
+        "missing_facts": {"type": "array", "items": {"type": "string"}},
+        "changed_facts": {"type": "array", "items": {"type": "string"}},
+        "confidence": {"type": "number"},
+    },
+    "required": ["equivalent", "missing_facts", "changed_facts", "confidence"],
+}
+
+
+@dataclass(frozen=True)
+class EquivalenceResult:
+    equivalent: bool
+    missing_facts: list[str]
+    changed_facts: list[str]
+    confidence: float
+
+    @property
+    def accepted(self) -> bool:
+        return self.equivalent and not self.missing_facts and not self.changed_facts and self.confidence >= 0.90
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+_NUMBER_RE = re.compile(r"(?<!\w)[+-]?\d+(?:[.,/]\d+)*(?:%|°[CF])?(?!\w)")
+_CODE_RE = re.compile(r"\b(?:[A-Za-z_$][\w$]*[._:/-][\w$._:/-]+|[A-Z]{2,}[A-Z0-9_-]*)\b")
+
+
+def rephrase_preservation_errors(original_text: str, candidate_text: str) -> list[str]:
+    errors: list[str] = []
+    for label, pattern in (("number", _NUMBER_RE), ("code", _CODE_RE)):
+        original = pattern.findall(original_text)
+        candidate = pattern.findall(candidate_text)
+        for token in original:
+            if candidate.count(token) < original.count(token):
+                errors.append(f"missing_{label}:{token}")
+    return list(dict.fromkeys(errors))
 
 
 async def rephrase_tts_text(
@@ -70,3 +114,41 @@ async def rephrase_tts_text(
     if not rephrased:
         raise ValueError(f"{segment_id}: tts_rephrase_empty")
     return rephrased
+
+
+async def judge_tts_equivalence(
+    llm_provider: object,
+    *,
+    original_text: str,
+    candidate_text: str,
+    segment_id: str,
+) -> EquivalenceResult:
+    system_prompt = (
+        "Judge whether a shortened Vietnamese TTS candidate preserves every fact and relationship in the original. "
+        "Be strict about negation, numbers, code, names, technical terms, conditions, and clause relationships. "
+        "Return raw JSON only. equivalent may be true only when nothing is missing or changed."
+    )
+    user_prompt = json.dumps({
+        "segment_id": segment_id,
+        "original_text": original_text,
+        "candidate_text": candidate_text,
+        "minimum_confidence": 0.90,
+    }, ensure_ascii=False)
+    if hasattr(llm_provider, "complete_structured_json"):
+        result = await llm_provider.complete_structured_json(
+            system_prompt,
+            user_prompt,
+            _EQUIVALENCE_SCHEMA,
+            response_name="tts_equivalence_output",
+            response_description="Semantic equivalence decision for a TTS rephrase.",
+        )
+    elif hasattr(llm_provider, "complete_json"):
+        result = await llm_provider.complete_json(system_prompt, user_prompt, schema=_EQUIVALENCE_SCHEMA)
+    else:
+        raise AttributeError("LLM provider does not support structured JSON completion")
+    return EquivalenceResult(
+        equivalent=bool(result.get("equivalent", False)),
+        missing_facts=[str(item) for item in result.get("missing_facts", [])],
+        changed_facts=[str(item) for item in result.get("changed_facts", [])],
+        confidence=float(result.get("confidence", 0.0)),
+    )

@@ -183,6 +183,7 @@ def test_saved_tts_override_is_applied_on_later_resume(tmp_path: Path, monkeypat
         action="edit",
         display_text="saved display",
         spoken_text="saved spoken",
+        cue_set_checksum=stages._cue_set_checksum(ctx.artifact_json("dubbing_cues.v2.json")["cues"]),
     )
     attempts: list[str] = []
 
@@ -233,7 +234,7 @@ def test_run_tts_regenerates_when_completed_checkpoint_has_no_exact_row(tmp_path
     assert manifest["segments"][0]["spoken_text"] == "cached speech"
 
 
-def test_run_tts_recovers_exact_completed_row_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_tts_invalidates_completed_row_without_sentence_first_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cue = _cue("cue_1", start_ms=0, spoken_text="original spoken text")
     ctx = _context(tmp_path, [cue])
     write_json_atomic(
@@ -283,16 +284,8 @@ def test_run_tts_recovers_exact_completed_row_metadata(tmp_path: Path, monkeypat
     monkeypatch.setattr(stages, "produce_provider_tts_segment", fail_produce_provider_tts_segment)
     monkeypatch.setattr(stages, "assemble_commentary_track", lambda **kwargs: synthesize_tone_wav(kwargs["output_audio"], 1000))
 
-    stages.run_tts(ctx, 1000)
-
-    manifest = json.loads(ctx.paths.artifact_path("tts_manifest.v1.json").read_text(encoding="utf-8"))
-    recovered = manifest["segments"][0]
-    assert recovered["final_text"] == "shortened text"
-    assert recovered["final_text_chars"] == len("shortened text")
-    assert recovered["stretch_ratio"] == 1.3
-    assert recovered["rephrase_attempts"] == 2
-    assert recovered["semantic_metrics"] == row["semantic_metrics"]
-    assert recovered["quality_attempts"] == row["quality_attempts"]
+    with pytest.raises(AssertionError, match="exact completed row should be reused"):
+        stages.run_tts(ctx, 1000)
 
 
 def test_run_tts_mock_resume_preserves_semantic_metrics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -487,7 +480,7 @@ def test_terminal_tts_review_explains_duration_failure(tmp_path: Path) -> None:
     assert "tts_duration_exceeds_max_speedup" in report
     assert "audio is too long for this cue" in report
     assert "shorten spoken_text" in report
-    assert "silence" in report
+    assert "accept overflow" in report
 
 
 def test_terminal_tts_review_explains_char_limit_failure(tmp_path: Path) -> None:
@@ -549,6 +542,22 @@ def test_terminal_tts_review_prints_heard_asr_from_quality_attempts(tmp_path: Pa
     assert "metrics: cer=0.2 token_recall=0.7 attempts=2" in report
     assert "heard_asr: d sinh của hát này" in report
     assert "audio_attempts: raw/tts/cue_1.attempt_001.wav, raw/tts/cue_1.attempt_002.wav" in report
+
+
+def test_terminal_tts_review_requires_double_confirmation_for_destructive_omit(tmp_path: Path) -> None:
+    ctx = _context(tmp_path, [_cue("cue_1", start_ms=0, spoken_text="Không được tự xóa")])
+    request = TTSReviewRequest(
+        paths=ctx.paths,
+        cue=dict(ctx.artifact_json("dubbing_cues.v2.json")["cues"][0], segment_id="cue_1"),
+        all_cues=ctx.artifact_json("dubbing_cues.v2.json")["cues"],
+        failed_row={"final_error": "cue_1: tts_duration_exceeds_max_speedup"},
+    )
+    stdin = FakeTTYInput("d\nOMIT cue_1\nYES DELETE SOURCE CONTENT\n")
+    stdout = CapturingTTYOutput()
+
+    decision = TerminalTTSReviewHandler(stdin=stdin, stdout=stdout).review(request)
+
+    assert decision.action == "destructive_omit"
 
 
 def test_suspicious_unicode_flags_mixed_script_vietnamese() -> None:

@@ -10,6 +10,10 @@ from dubber.core.models import ASRChunkingConfig, ASRServiceConfig, DubberConfig
 
 def load_config(path: Path | str) -> DubberConfig:
     raw = _load_mapping(Path(path))
+    return load_config_mapping(raw)
+
+
+def load_config_mapping(raw: dict[str, Any]) -> DubberConfig:
     project = raw.get("project", {})
     runtime = raw.get("runtime", {})
     input_config = raw.get("input", {})
@@ -19,12 +23,24 @@ def load_config(path: Path | str) -> DubberConfig:
     mixing = raw.get("mixing", {})
     subtitles = raw.get("subtitles", {})
     vad = raw.get("vad", {})
+    _reject_unknown_keys(vad, {
+        "mode", "frame_ms", "threshold_ratio", "min_speech_duration_ms",
+        "target_min_chunk_ms", "preferred_max_chunk_ms", "hard_max_chunk_ms",
+        "silence_merge_threshold_ms", "context_padding_ms", "soft_split_allowed",
+        "silero_model_path", "silero_model_url", "silero_auto_download",
+        "silero_threshold", "min_silence_duration_ms", "speech_padding_ms", "merge_gap_ms",
+    }, "vad")
     asr_service = raw.get("asr_service", {})
     asr_chunking = raw.get("asr_chunking", {})
     transcript_segmentation = raw.get("transcript_segmentation", {})
     asr_chunking_config = _load_asr_chunking_config(asr_chunking)
     llm_service = raw.get("llm_service", {})
     tts_service = raw.get("tts_service", {})
+    if "clause_pause_threshold_ms" in tts_service:
+        raise ValueError(
+            "Unsupported tts_service config key: clause_pause_threshold_ms; "
+            "sentence-first cues define semantic boundaries before TTS"
+        )
     return DubberConfig(
         project=ProjectConfig(
             name=str(project.get("name", "video-dubber")),
@@ -60,9 +76,9 @@ def load_config(path: Path | str) -> DubberConfig:
             llm_adjudication=bool(source_normalization.get("llm_adjudication", False)),
         ),
         dubbing_cues=DubbingCueConfig(
-            target_duration_ms=int(dubbing_cues.get("target_duration_ms", 4_000)),
-            min_duration_ms=int(dubbing_cues.get("min_duration_ms", 1_500)),
-            max_duration_ms=int(dubbing_cues.get("max_duration_ms", 6_000)),
+            target_duration_ms=int(dubbing_cues.get("target_duration_ms", 8_000)),
+            min_duration_ms=int(dubbing_cues.get("min_duration_ms", 2_500)),
+            max_duration_ms=int(dubbing_cues.get("max_duration_ms", 12_000)),
         ),
         mixing=MixingConfig(
             original_ducking_db=float(mixing.get("original_ducking_db", -22.0)),
@@ -138,14 +154,13 @@ def load_config(path: Path | str) -> DubberConfig:
             voice=str(tts_service.get("voice", "nova")),
             quality_retry_attempts=int(tts_service.get("quality_retry_attempts", 3)),
             rephrase_attempts=int(tts_service.get("rephrase_attempts", 2)),
-            max_speedup_ratio=float(tts_service.get("max_speedup_ratio", 1.3)),
+            max_speedup_ratio=float(tts_service.get("max_speedup_ratio", 1.2)),
             min_rms=float(tts_service.get("min_rms", 500)),
             silence_rms_threshold=int(tts_service.get("silence_rms_threshold", 120)),
             max_edge_silence_ms=int(tts_service.get("max_edge_silence_ms", 1200)),
             max_internal_silence_ms=int(tts_service.get("max_internal_silence_ms", 2500)),
             clipping_peak_threshold=int(tts_service.get("clipping_peak_threshold", 32760)),
             max_clipped_sample_ratio=float(tts_service.get("max_clipped_sample_ratio", 0.001)),
-            clause_pause_threshold_ms=int(tts_service.get("clause_pause_threshold_ms", 700)),
             max_overflow_ms=int(tts_service.get("max_overflow_ms", 6_000)),
             overflow_reserve_ms=int(tts_service.get("overflow_reserve_ms", 120)),
             start_delay_ms=int(tts_service.get("start_delay_ms", 0)),
@@ -164,6 +179,12 @@ def _vad_mode(values: dict[str, Any]) -> str:
     if mode not in allowed:
         raise ValueError("vad.mode must be one of: asr_context_chunks, silero_vad")
     return mode
+
+
+def _reject_unknown_keys(values: dict[str, Any], allowed: set[str], section: str) -> None:
+    unknown = sorted(set(values) - allowed)
+    if unknown:
+        raise ValueError(f"Unsupported {section} config keys: {', '.join(unknown)}")
 
 
 def _load_asr_chunking_config(values: dict[str, Any]) -> ASRChunkingConfig:

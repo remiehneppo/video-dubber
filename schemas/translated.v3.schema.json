@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Translated semantic units v3",
+  "type": "object",
+  "required": ["schema_version", "planner_version", "input_checksum", "semantic_unit_checksum", "semantic_units", "semantic_validation"],
+  "properties": {
+    "schema_version": {"const": "3.0"},
+    "planner_version": {"type": "string"},
+    "input_checksum": {"type": "string"},
+    "semantic_unit_checksum": {"type": "string"},
+    "segments": {"type": "array", "items": {"type": "object"}},
+    "semantic_units": {"type": "array", "items": {"type": "object"}},
+    "semantic_validation": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["semantic_unit_id", "valid", "errors", "risk_reasons", "gate_required"],
+        "properties": {
+          "semantic_unit_id": {"type": "string"},
+          "valid": {"type": "boolean"},
+          "errors": {"type": "array", "items": {"type": "string"}},
+          "risk_reasons": {"type": "array", "items": {"type": "string"}},
+          "gate_required": {"type": "boolean"},
+          "gate_provenance": {"type": ["object", "null"]}
+        }
+      }
+    }
+  }
+}

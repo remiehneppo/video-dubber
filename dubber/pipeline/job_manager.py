@@ -5,11 +5,10 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 from collections.abc import Callable
-from dataclasses import dataclass
-from dataclasses import replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
-from dubber.core.config import load_config
+from dubber.core.config import load_config, load_config_mapping
 from dubber.core.concurrency import ProviderConcurrency
 from dubber.core.enums import JobStatus, StageName, StageStatus
 from dubber.core.io import read_json, write_json_atomic
@@ -104,7 +103,7 @@ class JobManager:
         manifest = ArtifactManifest.create(job_id, paths.manifest_file)
         copied_input = paths.input_dir / input_path.name
         shutil.copy2(input_path, copied_input)
-        self._write_resolved_config(paths, options, config.project.domain, config.project.domain_profile)
+        self._write_resolved_config(paths, options, config)
         store.save()
         manifest.save()
         ctx = self._context(paths, store, manifest, config)
@@ -130,6 +129,7 @@ class JobManager:
         store = CheckpointStore.load(paths.job_state_file)
         manifest = ArtifactManifest.load(paths.manifest_file)
         config = self._load_resolved_config(paths)
+        self._persist_resolved_snapshot_if_missing(paths, config)
         if self.concurrency is None:
             self.concurrency = ProviderConcurrency(config.runtime)
         self._restore_provider_context(paths, config)
@@ -310,7 +310,7 @@ class JobManager:
             else:
                 tts_audio = ctx.paths.tts_dir / "mix.wav"
                 if not tts_audio.exists():
-                    tts_manifest = read_json(ctx.paths.artifact_path("tts_manifest.v1.json"))
+                    tts_manifest = read_json(ctx.paths.artifact_path("tts_manifest.v2.json"))
                     assemble_commentary_track(
                         paths=ctx.paths,
                         ffmpeg=self.ffmpeg,
@@ -401,11 +401,11 @@ class JobManager:
             StageName.GLOSSARY: (("glossary", 1),),
             StageName.TRANSLATION: (
                 ("translation_blocks", 1),
-                ("dubbing_cues", 2),
+                ("dubbing_cues", 3),
                 ("speech_timeline", 1),
-                ("translated", 2),
+                ("translated", 3),
             ),
-            StageName.TTS: (("tts_segments", 1), ("tts_manifest", 1), ("spoken_cues", 1)),
+            StageName.TTS: (("tts_segments", 1), ("tts_manifest", 2), ("spoken_cues", 1)),
             StageName.MIXING: (("output_video", 1),),
         }
         for stage in StageName:
@@ -473,6 +473,7 @@ class JobManager:
             for filename in (
                 "tts_interactive_overrides.v1.json",
                 "tts_manifest.v1.json",
+                "tts_manifest.v2.json",
                 "spoken_cues.v1.json",
             ):
                 path = ctx.paths.artifact_path(filename)
@@ -516,7 +517,7 @@ class JobManager:
         )
         copied_input = paths.resolve_relative(store.state.input_file)
         duration_ms = self.ffmpeg.duration_ms(copied_input)
-        cues = read_json(paths.artifact_path("dubbing_cues.v2.json"))["cues"]
+        cues = read_json(paths.artifact_path("dubbing_cues.v3.json"))["cues"]
         matching = [cue for cue in cues if str(cue["cue_id"]) == segment_id]
         if not matching:
             raise ValueError(f"Unknown segment_id: {segment_id}")
@@ -545,18 +546,20 @@ class JobManager:
         self,
         paths: WorkspacePaths,
         options: RunOptions,
-        default_domain: str,
-        default_domain_profile: str,
+        config,
     ) -> None:
         config_path = options.config_path.expanduser().resolve() if options.config_path is not None else None
+        snapshot = _json_config_snapshot(config)
         write_json_atomic(
             paths.root / "config.resolved.json",
             {
+                "schema_version": "2.0",
                 "provider_mode": options.provider_mode,
-                "domain": options.domain or default_domain,
-                "domain_profile": options.domain_profile if options.domain_profile is not None else default_domain_profile,
+                "domain": config.project.domain,
+                "domain_profile": config.project.domain_profile,
                 "glossary_review": options.glossary_review,
                 "config_path": str(config_path) if config_path is not None else None,
+                "config_snapshot": snapshot,
             },
         )
 
@@ -567,10 +570,31 @@ class JobManager:
         resolved = read_json(resolved_path)
         config_path_value = resolved.get("config_path")
         config_path = Path(str(config_path_value)) if config_path_value else Path("config.example.yaml")
-        config = load_config(config_path)
+        snapshot = resolved.get("config_snapshot")
+        if isinstance(snapshot, dict):
+            live_config = load_config(config_path) if config_path.exists() else load_config_mapping(snapshot)
+            snapshot = {key: dict(value) if isinstance(value, dict) else value for key, value in snapshot.items()}
+            for section in ("asr_service", "llm_service", "tts_service"):
+                values = snapshot.setdefault(section, {})
+                if isinstance(values, dict):
+                    values["api_key"] = getattr(live_config, section).api_key
+            config = load_config_mapping(snapshot)
+        else:
+            config = load_config(config_path)
         domain = str(resolved.get("domain", config.project.domain))
         domain_profile = str(resolved.get("domain_profile", config.project.domain_profile))
         return replace(config, project=replace(config.project, domain=domain, domain_profile=domain_profile))
+
+    def _persist_resolved_snapshot_if_missing(self, paths: WorkspacePaths, config) -> None:
+        resolved_path = paths.root / "config.resolved.json"
+        if not resolved_path.exists():
+            return
+        resolved = read_json(resolved_path)
+        if isinstance(resolved.get("config_snapshot"), dict):
+            return
+        resolved["schema_version"] = "2.0"
+        resolved["config_snapshot"] = _json_config_snapshot(config)
+        write_json_atomic(resolved_path, resolved)
 
     def _restore_provider_context(self, paths: WorkspacePaths, config) -> None:
         resolved_path = paths.root / "config.resolved.json"
@@ -579,6 +603,23 @@ class JobManager:
             self.provider_mode = str(resolved.get("provider_mode", self.provider_mode))
         if self.provider_mode == "openai_compatible" and self.provider_bundle is None:
             self.provider_bundle = build_provider_bundle(config)
+
+
+def _json_config_snapshot(config) -> dict[str, object]:
+    def convert(value):
+        if isinstance(value, Path):
+            return str(value)
+        if isinstance(value, dict):
+            return {
+                str(key): convert(item)
+                for key, item in value.items()
+                if str(key) != "api_key"
+            }
+        if isinstance(value, list):
+            return [convert(item) for item in value]
+        return value
+
+    return convert(asdict(config))
 
 
 @dataclass(frozen=True)

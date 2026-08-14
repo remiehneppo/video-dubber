@@ -48,14 +48,15 @@ from dubber.transcript.normalization import (
     find_source_normalization_candidates,
     normalize_transcript_segments,
 )
-from dubber.transcript.sentences import build_source_sentences
+from dubber.transcript.sentences import PLANNER_VERSION, build_source_sentences
 from dubber.transcript.timeline import build_speech_timeline
 from dubber.translation.block_builder import TranslationContextBlock, build_translation_context_blocks
 from dubber.translation.compressor import compress_segment_translation
 from dubber.translation.glossary import normalize_glossary_terms
-from dubber.translation.validator import validate_translations
+from dubber.translation.validator import validate_semantic_unit, validate_translations
 
 logger = logging.getLogger(__name__)
+SEMANTIC_POLICY_VERSION = "meaning-preserving-v1"
 
 _HIGH_RISK_CUE_FLAGS = frozenset({
     "chunk_text_fallback",
@@ -67,6 +68,9 @@ _HIGH_RISK_CUE_FLAGS = frozenset({
     "source_normalized_repetitive_asr_loop",
     "tts_timing_density_high",
     "word_timestamps_missing",
+    "semantic_boundary_review_required",
+    "semantic_validation_failed",
+    "sentence_split_at_clause",
 })
 _BOUNDARY_WORD_RE = re.compile(r"\w+|[^\w\s]", re.UNICODE)
 
@@ -370,6 +374,172 @@ def _translation_response_schema(*, generate_spoken_text: bool = True) -> dict[s
         },
         "required": ["segments"],
     }
+
+
+def _boundary_response_schema() -> dict[str, object]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "word_indices": {"type": "array", "items": {"type": "integer"}},
+            "confidence": {"type": "number"},
+        },
+        "required": ["word_indices", "confidence"],
+    }
+
+
+def _semantic_gate_response_schema() -> dict[str, object]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "equivalent": {"type": "boolean"},
+            "missing_facts": {"type": "array", "items": {"type": "string"}},
+            "changed_facts": {"type": "array", "items": {"type": "string"}},
+            "confidence": {"type": "number"},
+        },
+        "required": ["equivalent", "missing_facts", "changed_facts", "confidence"],
+    }
+
+
+def _run_translation_semantic_gate(
+    ctx: StageContext,
+    source: dict[str, object],
+    translated: dict[str, object],
+) -> dict[str, object]:
+    result = asyncio.run(ctx.require_concurrency().run_llm(lambda: _request_structured_json(
+        ctx.require_provider_bundle().llm,
+        (
+            "Judge whether the Vietnamese translation preserves all meaning in the English semantic unit. "
+            "Be strict about numbers, negation, code, technical terms, conditions, and clause relationships. Return raw JSON only."
+        ),
+        json.dumps({
+            "semantic_unit_id": source["segment_id"],
+            "source_text": source.get("source_text", ""),
+            "translated_text": translated.get("display_text", ""),
+            "minimum_confidence": 0.90,
+        }, ensure_ascii=False),
+        _semantic_gate_response_schema(),
+        response_name="translation_semantic_gate_output",
+        response_description="Semantic equivalence decision for one translated semantic unit.",
+    )))
+    missing = [str(item) for item in result.get("missing_facts", [])]
+    changed = [str(item) for item in result.get("changed_facts", [])]
+    confidence = float(result.get("confidence", 0.0))
+    equivalent = bool(result.get("equivalent", False))
+    return {
+        "equivalent": equivalent,
+        "missing_facts": missing,
+        "changed_facts": changed,
+        "confidence": confidence,
+        "accepted": equivalent and not missing and not changed and confidence >= 0.90,
+        "judge": "llm",
+    }
+
+
+def _retry_semantic_unit_translation(
+    ctx: StageContext,
+    *,
+    domain: str,
+    profile: DomainProfile,
+    source: dict[str, object],
+    glossary_terms: list[dict[str, object]],
+    protected_spans: list[ProtectedSpan],
+) -> dict[str, object]:
+    unit_id = str(source["segment_id"])
+    result = asyncio.run(ctx.require_concurrency().run_llm(lambda: _request_structured_json(
+        ctx.require_provider_bundle().llm,
+        _translation_system_prompt(
+            domain,
+            profile,
+            retry_instruction=(
+                "Semantic retry: the prior translation failed equivalence review. "
+                "Restore every fact, number, technical term, condition, and clause relationship."
+            ),
+            generate_spoken_text=ctx.config.translation.generate_spoken_text,
+        ),
+        json.dumps({
+            "instruction": _translation_instruction(
+                generate_spoken_text=ctx.config.translation.generate_spoken_text
+            ),
+            "required_target_segment_ids": [unit_id],
+            "domain": domain,
+            "domain_profile": profile.artifact_id,
+            "target_segments": [source],
+            "context_before": [],
+            "context_after": [],
+            "protected_spans": {unit_id: protected_spans_prompt(protected_spans)},
+            "glossary": glossary_terms,
+        }, ensure_ascii=False),
+        _translation_response_schema(
+            generate_spoken_text=ctx.config.translation.generate_spoken_text
+        ),
+        response_name="translation_semantic_retry_output",
+        response_description="Corrected translation for one semantic unit.",
+    )))
+    items = [item for item in result.get("segments", []) if str(item.get("segment_id", "")) == unit_id]
+    if len(items) != 1:
+        raise ValueError(f"{unit_id}: semantic retry must return exactly one matching semantic_unit_id")
+    item = items[0]
+    display_text = str(item.get("display_text") or item.get("vi_text") or "").strip()
+    errors = protected_translation_errors(str(source.get("source_text", "")), display_text, protected_spans)
+    if not display_text or errors:
+        raise ValueError(f"{unit_id}: semantic retry invalid: {'; '.join(errors) or 'empty translation'}")
+    candidate: dict[str, object] = {
+        "segment_id": unit_id,
+        "semantic_unit_id": unit_id,
+        "source_text": source.get("source_text", ""),
+        "vi_text": display_text,
+        "display_text": display_text,
+        "spoken_text": str(item.get("spoken_text") or ""),
+        "protected_spans": [span.to_dict() for span in protected_spans],
+        "used_terms": list(item.get("used_terms", [])),
+        "length_ratio": float(item.get("length_ratio", 1.0)),
+        "translation_warnings": list(item.get("translation_warnings", [])),
+    }
+    if not ctx.config.translation.generate_spoken_text:
+        candidate["spoken_text"] = normalize_spoken_text(display_text, protected_spans)
+    return candidate
+
+
+def _boundary_selector(ctx: StageContext) -> Callable[[list[dict[str, object]], list[int], int], list[int]] | None:
+    if (
+        ctx.provider_mode != "openai_compatible"
+        or not hasattr(ctx.require_provider_bundle().llm, "complete_structured_json")
+    ):
+        return None
+
+    def select(words: list[dict[str, object]], allowed: list[int], max_duration_ms: int) -> list[int]:
+        if not allowed:
+            return []
+        payload = {
+            "instruction": "Choose only clause-ending word indices. Preserve every word and do not split a dependency, code identifier, or formula.",
+            "max_duration_ms": max_duration_ms,
+            "allowed_word_indices": allowed,
+            "words": [
+                {"word_index": int(word.get("word_index", index)), "text": str(word.get("text", "")), "start_ms": word.get("start_ms"), "end_ms": word.get("end_ms")}
+                for index, word in enumerate(words)
+            ],
+        }
+        try:
+            result = asyncio.run(_request_structured_json(
+                ctx.require_provider_bundle().llm,
+                "Select a grammatically complete clause boundary for sentence-first dubbing. Return raw JSON only.",
+                json.dumps(payload, ensure_ascii=False),
+                _boundary_response_schema(),
+                response_name="semantic_boundary_output",
+                response_description="Validated word indices for a semantic clause boundary.",
+            ))
+        except (LLMStructuredOutputError, ValueError, TypeError, KeyError):
+            return []
+        indices = result.get("word_indices", [])
+        confidence = float(result.get("confidence", 0.0))
+        if not isinstance(indices, list) or confidence < 0.90:
+            return []
+        parsed = [int(index) for index in indices if not isinstance(index, bool)]
+        return parsed if parsed == sorted(set(parsed)) and all(index in allowed for index in parsed) else []
+
+    return select
 
 def _source_normalization_suggestion_schema() -> dict[str, object]:
     return {
@@ -1031,7 +1201,11 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
     glossary = ctx.artifact_json("glossary.locked.json")
     publisher = StageArtifacts(ctx.paths, ctx.store, ctx.manifest)
     cue_config = ctx.config.dubbing_cues
-    source_sentences = build_source_sentences(transcript["segments"]) or list(transcript["segments"])
+    source_sentences = build_source_sentences(
+        transcript["segments"],
+        max_duration_ms=cue_config.max_duration_ms,
+        boundary_selector=_boundary_selector(ctx),
+    ) or list(transcript["segments"])
     cues = build_dubbing_cues(
         source_sentences,
         target_duration_ms=cue_config.target_duration_ms,
@@ -1041,69 +1215,112 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
     publisher.publish_json(
         stage=StageName.TRANSLATION,
         name="source_sentences",
-        filename="source_sentences.v1.json",
-        payload={"schema_version": "1.0", "sentences": source_sentences},
+        filename="source_sentences.v2.json",
+        payload={
+            "schema_version": "2.0",
+            "planner_version": PLANNER_VERSION,
+            "semantic_units": source_sentences,
+            "sentences": source_sentences,
+        },
+        version=2,
+        schema_version="2.0",
         status=StageStatus.RUNNING,
         done=len(source_sentences),
         total=len(source_sentences),
     )
+    write_json_atomic(
+        ctx.paths.artifact_path("source_sentences.v1.json"),
+        {"schema_version": "1.0", "sentences": source_sentences},
+    )
     transcript_by_id = {str(segment["segment_id"]): segment for segment in transcript["segments"]}
-    cue_segments = []
-    cue_protected_spans: dict[str, list[ProtectedSpan]] = {}
-    for cue in cues:
-        cue_id = str(cue["cue_id"])
-        parents = [transcript_by_id[parent_id] for parent_id in cue["parent_segment_ids"] if parent_id in transcript_by_id]
-        cue["source_text_raw"] = str(cue.get("source_text_raw", "")).strip() or " ".join(
+    semantic_segments: list[dict[str, object]] = []
+    semantic_protected_spans: dict[str, list[ProtectedSpan]] = {}
+    for unit in source_sentences:
+        semantic_unit_id = str(unit.get("semantic_unit_id") or unit["segment_id"])
+        parents = [transcript_by_id[parent_id] for parent_id in unit["parent_segment_ids"] if parent_id in transcript_by_id]
+        unit["source_text_raw"] = str(unit.get("source_text_raw", "")).strip() or " ".join(
             str(parent.get("source_text_raw", parent.get("source_text", ""))).strip()
             for parent in parents
-        ).strip() or str(cue.get("source_text", ""))
+        ).strip() or str(unit.get("source_text", ""))
         normalization_edits = [
             edit
             for parent in parents
             for edit in parent.get("normalization_edits", [])
-            if _normalization_item_applies_to_cue(edit, cue)
+            if _normalization_item_applies_to_cue(edit, unit)
         ]
         normalization_suggestions = [
             suggestion
             for parent in parents
             for suggestion in parent.get("normalization_suggestions", [])
-            if _normalization_item_applies_to_cue(suggestion, cue)
+            if _normalization_item_applies_to_cue(suggestion, unit)
         ]
         normalization_confidences = [float(parent.get("normalization_confidence", 1.0)) for parent in parents] or [1.0]
-        cue["normalization_edits"] = normalization_edits
-        cue["normalization_suggestions"] = normalization_suggestions
-        cue["normalization_confidence"] = min(normalization_confidences)
-        cue["risk_flags"] = list(dict.fromkeys([
-            *list(cue.get("risk_flags", [])),
+        unit["normalization_edits"] = normalization_edits
+        unit["normalization_suggestions"] = normalization_suggestions
+        unit["normalization_confidence"] = min(normalization_confidences)
+        unit["risk_flags"] = list(dict.fromkeys([
+            *list(unit.get("risk_flags", [])),
             *(flag for parent in parents for flag in parent.get("risk_flags", [])),
         ]))
-        spans = detect_protected_spans(str(cue.get("source_text", "")), profile)
-        cue_protected_spans[cue_id] = spans
-        cue["protected_spans"] = [span.to_dict() for span in spans]
-        cue_segments.append(
+        spans = detect_protected_spans(str(unit.get("source_text", "")), profile)
+        semantic_protected_spans[semantic_unit_id] = spans
+        unit["protected_spans"] = [span.to_dict() for span in spans]
+        semantic_segments.append(
             {
-                "segment_id": cue_id,
-                "source_text": cue["source_text"],
-                "start_ms": cue["start_ms"],
-                "end_ms": cue["end_ms"],
-                "duration_ms": cue["duration_ms"],
-                "parent_segment_ids": cue["parent_segment_ids"],
-                "source_text_raw": cue["source_text_raw"],
-                "normalization_edits": cue["normalization_edits"],
-                "normalization_suggestions": cue["normalization_suggestions"],
-                "normalization_confidence": cue["normalization_confidence"],
-                "risk_flags": cue["risk_flags"],
+                "segment_id": semantic_unit_id,
+                "semantic_unit_id": semantic_unit_id,
+                "source_text": unit["source_text"],
+                "start_ms": unit["start_ms"],
+                "end_ms": unit["end_ms"],
+                "duration_ms": unit["duration_ms"],
+                "parent_segment_ids": unit["parent_segment_ids"],
+                "source_text_raw": unit["source_text_raw"],
+                "normalization_edits": unit["normalization_edits"],
+                "normalization_suggestions": unit["normalization_suggestions"],
+                "normalization_confidence": unit["normalization_confidence"],
+                "risk_flags": unit["risk_flags"],
+                "boundary_type": unit.get("boundary_type"),
+                "boundary_confidence": unit.get("boundary_confidence"),
                 "protected_spans": [span.to_dict() for span in spans],
             }
         )
+    enriched_unit_by_id = {str(unit["segment_id"]): unit for unit in semantic_segments}
+    for cue in cues:
+        child_units = [
+            enriched_unit_by_id[str(unit_id)]
+            for unit_id in cue.get("semantic_unit_ids", [])
+            if str(unit_id) in enriched_unit_by_id
+        ]
+        cue["normalization_edits"] = [
+            edit for unit in child_units for edit in unit.get("normalization_edits", [])
+        ]
+        cue["normalization_suggestions"] = [
+            suggestion for unit in child_units for suggestion in unit.get("normalization_suggestions", [])
+        ]
+        cue["normalization_confidence"] = min(
+            [float(unit.get("normalization_confidence", 1.0)) for unit in child_units] or [1.0]
+        )
+        cue["risk_flags"] = list(dict.fromkeys([
+            *list(cue.get("risk_flags", [])),
+            *(str(flag) for unit in child_units for flag in unit.get("risk_flags", [])),
+        ]))
     review_locked = _load_review_locked(ctx)
     locked_translation_overrides = _locked_review_overrides_by_cue_id(review_locked, cues, domain_profile=profile.artifact_id)
-    blocks = _translation_blocks(ctx, cue_segments)
+    blocks = _translation_blocks(ctx, semantic_segments)
     block_ids = [f"block_{index:06d}" for index in range(1, len(blocks) + 1)]
+    translation_input_checksum = _translation_input_checksum(
+        semantic_segments,
+        glossary["terms"],
+        ctx,
+        domain_profile=profile.artifact_id,
+    )
     checkpoint = SegmentCheckpointStore.load_or_create(
         ctx.paths.artifact_path("translation_blocks.v1.json"),
         stage=StageName.TRANSLATION.value,
         segment_ids=block_ids,
+        planner_version=PLANNER_VERSION,
+        input_checksum=translation_input_checksum,
+        semantic_unit_checksum=_semantic_unit_checksum(source_sentences),
     )
     checkpoint.invalidate_missing_artifacts(ctx.paths.root)
     checkpoint.save()
@@ -1184,7 +1401,7 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
                                     "context_before": block.context_before,
                                     "context_after": block.context_after,
                                     "protected_spans": {
-                                        segment_id: protected_spans_prompt(cue_protected_spans.get(segment_id, []))
+                                        segment_id: protected_spans_prompt(semantic_protected_spans.get(segment_id, []))
                                         for segment_id in missing
                                     },
                                     "glossary": glossary["terms"],
@@ -1207,7 +1424,7 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
                     errors = protected_translation_errors(
                         str(targets_by_id[segment_id].get("source_text", "")),
                         vi_text,
-                        cue_protected_spans.get(segment_id, []),
+                        semantic_protected_spans.get(segment_id, []),
                     )
                     if errors:
                         override = locked_translation_overrides.get(segment_id)
@@ -1222,7 +1439,7 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
                                     targets_by_id[segment_id],
                                     item,
                                     errors=errors,
-                                    protected_spans=cue_protected_spans.get(segment_id, []),
+                                    protected_spans=semantic_protected_spans.get(segment_id, []),
                                 ),
                             )
                         protected_retry_used.add(segment_id)
@@ -1232,7 +1449,7 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
                         spoken_errors = _translation_spoken_text_errors(
                             vi_text,
                             str(item.get("spoken_text") or ""),
-                            cue_protected_spans.get(segment_id, []),
+                            semantic_protected_spans.get(segment_id, []),
                         )
                         if spoken_errors:
                             override = locked_translation_overrides.get(segment_id)
@@ -1247,7 +1464,7 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
                                         targets_by_id[segment_id],
                                         item,
                                         errors=spoken_errors,
-                                        protected_spans=cue_protected_spans.get(segment_id, []),
+                                        protected_spans=semantic_protected_spans.get(segment_id, []),
                                     ),
                                 )
                             protected_retry_used.add(segment_id)
@@ -1317,7 +1534,7 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
                         "vi_text": f"Đây là lát cắt dọc thuyết minh tiếng Việt mẫu cho {source['segment_id']}.",
                         "spoken_text": normalize_spoken_text(
                             f"Đây là lát cắt dọc thuyết minh tiếng Việt mẫu cho {source['segment_id']}.",
-                            cue_protected_spans.get(str(source["segment_id"]), []),
+                            semantic_protected_spans.get(str(source["segment_id"]), []),
                         ),
                         "used_terms": ["vertical slice"],
                         "length_ratio": 1.0,
@@ -1336,12 +1553,13 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
         for item in block_result.get("segments", []):
             provider_translations[str(item["segment_id"])] = item
 
-    translated_cues: list[dict[str, object]] = []
-    for source in cue_segments:
+    translated_units: list[dict[str, object]] = []
+    for source in semantic_segments:
         provider_segment = provider_translations.get(str(source["segment_id"]), {})
         display_text = str(provider_segment.get("display_text") or provider_segment.get("vi_text") or "")
         candidate = {
             "segment_id": source["segment_id"],
+            "semantic_unit_id": source["segment_id"],
             "source_text": source["source_text"],
             "vi_text": display_text,
             "display_text": display_text,
@@ -1359,21 +1577,115 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
         else:
             candidate["spoken_text"] = normalize_spoken_text(
                 str(candidate["display_text"]),
-                cue_protected_spans.get(str(source["segment_id"]), []),
+                semantic_protected_spans.get(str(source["segment_id"]), []),
             )
         candidate["translation_warnings"] = list(candidate["translation_warnings"]) + compressed.warnings
-        translated_cues.append(candidate)
+        translated_units.append(candidate)
 
-    _trim_repeated_boundary_prefixes(translated_cues, cue_protected_spans)
+    _trim_repeated_boundary_prefixes(translated_units, semantic_protected_spans, semantic_segments)
 
+    semantic_source_by_id = {str(item["segment_id"]): item for item in semantic_segments}
+    report_payload_by_id: dict[str, dict[str, object]] = {}
+    gate_candidates: list[tuple[int, dict[str, object], dict[str, object]]] = []
+    for index, translated_unit in enumerate(translated_units):
+        unit_id = str(translated_unit["segment_id"])
+        report = validate_semantic_unit(
+            semantic_source_by_id[unit_id],
+            translated_unit,
+            glossary["terms"],
+            protected_spans=[span.to_dict() for span in semantic_protected_spans.get(unit_id, [])],
+        )
+        if (
+            ctx.provider_mode == "openai_compatible"
+            and report.gate_required
+            and semantic_source_by_id[unit_id].get("boundary_type") != "manual"
+            and hasattr(ctx.require_provider_bundle().llm, "complete_structured_json")
+        ):
+            gate_candidates.append((index, semantic_source_by_id[unit_id], dict(translated_unit)))
+        else:
+            report_payload_by_id[unit_id] = report.to_dict()
+
+    def gate_translation_unit(
+        item: tuple[int, dict[str, object], dict[str, object]],
+    ) -> tuple[int, dict[str, object], dict[str, object]]:
+        index, source, translated_unit = item
+        unit_id = str(translated_unit["segment_id"])
+        gate_attempts: list[dict[str, object]] = []
+        for attempt in range(2):
+            try:
+                gate = _run_translation_semantic_gate(ctx, source, translated_unit)
+            except (LLMStructuredOutputError, ValueError, TypeError, KeyError) as exc:
+                gate = {"accepted": False, "error": str(exc), "judge": "llm"}
+            gate_attempts.append(gate)
+            if gate.get("accepted"):
+                break
+            if attempt == 0:
+                try:
+                    translated_unit = _retry_semantic_unit_translation(
+                        ctx,
+                        domain=domain,
+                        profile=profile,
+                        source=source,
+                        glossary_terms=glossary["terms"],
+                        protected_spans=semantic_protected_spans.get(unit_id, []),
+                    )
+                except (LLMStructuredOutputError, ValueError, TypeError, KeyError) as exc:
+                    gate_attempts.append({
+                        "accepted": False,
+                        "retry_error": str(exc),
+                        "judge": "translation_retry",
+                    })
+                    break
+        final_report = validate_semantic_unit(
+            source,
+            translated_unit,
+            glossary["terms"],
+            protected_spans=[span.to_dict() for span in semantic_protected_spans.get(unit_id, [])],
+        )
+        report_payload = final_report.to_dict()
+        accepted = bool(gate_attempts[-1].get("accepted"))
+        report_payload["gate_provenance"] = {"attempts": gate_attempts, "accepted": accepted}
+        if not accepted:
+            report_payload["valid"] = False
+            report_payload["errors"] = [
+                *list(report_payload.get("errors", [])),
+                "translation_semantic_gate_failed",
+            ]
+        return index, translated_unit, report_payload
+
+    if gate_candidates:
+        logger.info(
+            "translation semantic-gate concurrency=%s units=%s",
+            ctx.require_concurrency().llm_limit,
+            len(gate_candidates),
+        )
+        for index, translated_unit, report_payload in run_bounded(
+            gate_candidates,
+            gate_translation_unit,
+            max_workers=ctx.require_concurrency().llm_limit,
+        ):
+            translated_units[index] = translated_unit
+            report_payload_by_id[str(translated_unit["segment_id"])] = report_payload
+
+    semantic_validation_reports: list[dict[str, object]] = []
+    for translated_unit in translated_units:
+        unit_id = str(translated_unit["segment_id"])
+        report_payload = report_payload_by_id[unit_id]
+        translated_unit["semantic_validation"] = report_payload
+        semantic_validation_reports.append(report_payload)
+        if not bool(report_payload["valid"]):
+            translated_unit["translation_warnings"] = list(dict.fromkeys([
+                *list(translated_unit.get("translation_warnings", [])),
+                "semantic_validation_failed",
+            ]))
     validation = validate_translations(
-        cue_segments,
-        translated_cues,
+        semantic_segments,
+        translated_units,
         glossary["terms"],
         max_length_ratio=3.0,
         protected_spans_by_segment={
             segment_id: [span.to_dict() for span in spans]
-            for segment_id, spans in cue_protected_spans.items()
+            for segment_id, spans in semantic_protected_spans.items()
         },
     )
     protected_span_validation_errors: dict[str, list[str]] = {
@@ -1381,17 +1693,26 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
         for warning in validation.warnings
         if warning.get("warning") == "translation_protected_span_violation"
     }
-    translated_by_cue = {str(item["segment_id"]): item for item in translated_cues}
+    translated_by_unit = {str(item["segment_id"]): item for item in translated_units}
     for cue in cues:
         cue_id = str(cue["cue_id"])
-        translated = translated_by_cue[cue_id]
-        cue["translated_text"] = translated["display_text"]
-        cue["display_text"] = translated["display_text"]
-        cue["spoken_text"] = translated["spoken_text"]
-        cue["protected_spans"] = translated.get("protected_spans", [])
-        cue["used_terms"] = translated["used_terms"]
-        cue["translation_warnings"] = translated["translation_warnings"]
-        protected_errors = protected_span_validation_errors.get(cue_id, [])
+        children = [translated_by_unit[unit_id] for unit_id in cue.get("semantic_unit_ids", [])]
+        cue["translated_text"] = " ".join(str(item["display_text"]).strip() for item in children).strip()
+        cue["display_text"] = cue["translated_text"]
+        cue["spoken_text"] = " ".join(str(item["spoken_text"]).strip() for item in children).strip()
+        cue["protected_spans"] = [span for item in children for span in item.get("protected_spans", [])]
+        cue["used_terms"] = list(dict.fromkeys(term for item in children for term in item.get("used_terms", [])))
+        cue["translation_warnings"] = list(dict.fromkeys(warning for item in children for warning in item.get("translation_warnings", [])))
+        cue["semantic_validation"] = [item.get("semantic_validation") for item in children]
+        if any(not bool((item.get("semantic_validation") or {}).get("valid", False)) for item in children):
+            cue["risk_flags"] = list(dict.fromkeys([
+                *list(cue.get("risk_flags", [])),
+                "semantic_validation_failed",
+            ]))
+        protected_errors = [
+            error for unit_id in cue.get("semantic_unit_ids", [])
+            for error in protected_span_validation_errors.get(str(unit_id), [])
+        ]
         if protected_errors:
             cue["translation_protected_span_errors"] = protected_errors
             cue["risk_flags"] = list(dict.fromkeys([
@@ -1400,9 +1721,13 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
             ]))
         if ctx.config.translation.generate_spoken_text and not protected_errors:
             spoken_errors = _translation_spoken_text_errors(
-                str(translated["display_text"]),
-                str(translated["spoken_text"]),
-                cue_protected_spans.get(cue_id, []),
+                str(cue["display_text"]),
+                str(cue["spoken_text"]),
+                [
+                    ProtectedSpan(**{**span, "forbidden": tuple(span.get("forbidden", []))})
+                    for span in cue.get("protected_spans", [])
+                    if isinstance(span, dict)
+                ],
             )
             if spoken_errors:
                 cue["translation_spoken_text_errors"] = spoken_errors
@@ -1440,7 +1765,7 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
             "length_ratio": 1.0,
             "translation_warnings": list(dict.fromkeys(warning for cue in segment_children for warning in cue.get("translation_warnings", []))),
         })
-    review_items = _review_required_items(cues)
+    review_items = [] if ctx.provider_mode == "mock" else _review_required_items(cues)
     publisher.publish_file(
         stage=StageName.TRANSLATION,
         name="translation_blocks",
@@ -1452,14 +1777,17 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
     publisher.publish_json(
         stage=StageName.TRANSLATION,
         name="dubbing_cues",
-        filename="dubbing_cues.v2.json",
+        filename="dubbing_cues.v3.json",
         payload={
-            "schema_version": "2.0",
+            "schema_version": "3.0",
+            "planner_version": PLANNER_VERSION,
+            "input_checksum": translation_input_checksum,
+            "semantic_unit_checksum": _semantic_unit_checksum(source_sentences),
             "domain_profile": profile.artifact_id,
             "cues": [_dubbing_cue_v2(cue) for cue in cues],
         },
-        version=2,
-        schema_version="2.0",
+        version=3,
+        schema_version="3.0",
         status=StageStatus.RUNNING,
         done=len(cues),
         total=len(cues),
@@ -1480,6 +1808,37 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
     publisher.publish_json(
         stage=StageName.TRANSLATION,
         name="translated",
+        filename="translated.v3.json",
+        payload={
+            "schema_version": "3.0",
+            "planner_version": PLANNER_VERSION,
+            "input_checksum": translation_input_checksum,
+            "semantic_unit_checksum": _semantic_unit_checksum(source_sentences),
+            "domain_profile": profile.artifact_id,
+            "segments": [_translated_segment_v2(segment) for segment in translated_segments],
+            "semantic_units": translated_units,
+            "semantic_validation": semantic_validation_reports,
+            "validation_warnings": validation.warnings,
+        },
+        version=3,
+        schema_version="3.0",
+        done=len(cues),
+        total=len(cues),
+    )
+    # Compatibility snapshots are retained for readers that have not migrated;
+    # the pipeline itself resumes only from v3 plus planner/checksum metadata.
+    publisher.publish_json(
+        stage=StageName.TRANSLATION,
+        name="dubbing_cues",
+        filename="dubbing_cues.v2.json",
+        payload={"schema_version": "2.0", "domain_profile": profile.artifact_id, "cues": [_dubbing_cue_v2(cue) for cue in cues]},
+        version=2,
+        schema_version="2.0",
+        status=StageStatus.RUNNING,
+    )
+    publisher.publish_json(
+        stage=StageName.TRANSLATION,
+        name="translated",
         filename="translated.v2.json",
         payload={
             "schema_version": "2.0",
@@ -1489,8 +1848,6 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
         },
         version=2,
         schema_version="2.0",
-        done=len(cues),
-        total=len(cues),
     )
     if review_items:
         publisher.publish_json(
@@ -1544,6 +1901,12 @@ def _dubbing_cue_v2(cue: dict[str, object]) -> dict[str, object]:
         "source_chunk_ids": list(cue.get("source_chunk_ids", [])),
         "used_terms": list(cue.get("used_terms", [])),
         "translation_warnings": list(cue.get("translation_warnings", [])),
+        "semantic_unit_ids": list(cue.get("semantic_unit_ids", [])),
+        "sentence_ids": list(cue.get("sentence_ids", [])),
+        "boundary_confidence": float(cue.get("boundary_confidence", 1.0)),
+        "boundary_types": list(cue.get("boundary_types", [])),
+        "continuation": bool(cue.get("continuation", False)),
+        "semantic_validation": list(cue.get("semantic_validation", [])),
     }
 
 
@@ -1912,6 +2275,64 @@ def _cue_set_checksum(cues: list[dict[str, object]]) -> str:
     ).hexdigest()
 
 
+def _translation_input_checksum(
+    semantic_units: list[dict[str, object]],
+    glossary_terms: list[dict[str, object]],
+    ctx: StageContext,
+    *,
+    domain_profile: str,
+) -> str:
+    payload = {
+        "semantic_unit_checksum": _semantic_unit_checksum(semantic_units),
+        "glossary_terms": glossary_terms,
+        "domain": _effective_domain(ctx),
+        "domain_profile": domain_profile,
+        "translation": vars(ctx.config.translation),
+        "llm": {
+            "provider": ctx.config.llm_service.provider,
+            "base_url": ctx.config.llm_service.base_url,
+            "model": ctx.config.llm_service.model,
+        },
+        "semantic_policy_version": SEMANTIC_POLICY_VERSION,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _tts_input_checksum(cues: list[dict[str, object]], ctx: StageContext) -> str:
+    tts_config = {
+        key: value
+        for key, value in vars(ctx.config.tts_service).items()
+        if key != "api_key"
+    }
+    payload = {
+        "cue_set_checksum": _cue_set_checksum(cues),
+        "tts": tts_config,
+        "semantic_policy_version": SEMANTIC_POLICY_VERSION,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _semantic_unit_checksum(units: list[dict[str, object]]) -> str:
+    payload = [
+        {
+            "semantic_unit_id": str(unit.get("semantic_unit_id") or unit.get("segment_id") or ""),
+            "word_range": unit.get("word_range"),
+            "start_ms": int(unit.get("start_ms", 0)),
+            "end_ms": int(unit.get("end_ms", 0)),
+            "source_text": str(unit.get("source_text", "")),
+            "boundary_type": str(unit.get("boundary_type", "")),
+        }
+        for unit in units
+    ]
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
 def _review_timing_value(value: object, *, cue_id: str, field: str) -> int:
     if isinstance(value, bool):
         raise ValueError(f"{cue_id}: review timing override {field} must be a non-negative integer")
@@ -1941,13 +2362,21 @@ def _validate_review_timing_override(cues: list[dict[str, object]], index: int, 
 def _trim_repeated_boundary_prefixes(
     cues: list[dict[str, object]],
     cue_protected_spans: dict[str, list[ProtectedSpan]],
+    source_segments: list[dict[str, object]] | None = None,
 ) -> None:
     previous_text = ""
+    previous_source = ""
+    source_by_id = {
+        str(segment.get("segment_id", "")): str(segment.get("source_text", ""))
+        for segment in (source_segments or [])
+    }
     for cue in cues:
         current_text = str(cue.get("display_text") or "").strip()
+        current_source = source_by_id.get(str(cue.get("segment_id", "")), str(cue.get("source_text", "")))
         if previous_text and current_text:
             trimmed_text, trimmed = _trim_repeated_boundary_prefix(previous_text, current_text)
-            if trimmed and trimmed_text != current_text:
+            _, source_repeats = _trim_repeated_boundary_prefix(previous_source, current_source)
+            if trimmed and trimmed_text != current_text and not source_repeats:
                 cue["display_text"] = trimmed_text
                 cue["vi_text"] = trimmed_text
                 cue["spoken_text"] = normalize_spoken_text(
@@ -1958,7 +2387,12 @@ def _trim_repeated_boundary_prefixes(
                 warnings.append("boundary_overlap_trimmed")
                 cue["translation_warnings"] = list(dict.fromkeys(warnings))
                 current_text = trimmed_text
+            elif trimmed and source_repeats:
+                warnings = list(cue.get("translation_warnings", []))
+                warnings.append("intentional_source_repetition_preserved")
+                cue["translation_warnings"] = list(dict.fromkeys(warnings))
         previous_text = current_text
+        previous_source = current_source
 
 
 def _trim_repeated_boundary_prefix(previous_text: str, current_text: str) -> tuple[str, bool]:
@@ -2121,7 +2555,13 @@ def run_tts(
     crash_after_segments: int | None = None,
     tts_review_handler: Callable[[TTSReviewRequest], TTSReviewDecision] | None = None,
 ) -> Path:
-    cues = ctx.artifact_json("dubbing_cues.v2.json")["cues"]
+    cue_artifact = (
+        "dubbing_cues.v3.json"
+        if ctx.paths.artifact_path("dubbing_cues.v3.json").exists()
+        else "dubbing_cues.v2.json"
+    )
+    cue_payload = ctx.artifact_json(cue_artifact)
+    cues = cue_payload["cues"]
     timeline_overflow_by_cue = _timeline_overflow_by_cue(ctx.artifact_json("speech_timeline.v1.json"))
     segments = [
         {
@@ -2134,10 +2574,25 @@ def run_tts(
     ]
     _apply_tts_overrides(ctx, segments)
     segment_ids = [str(segment["segment_id"]) for segment in segments]
+    tts_input_checksum = _tts_input_checksum(cues, ctx)
     checkpoint = SegmentCheckpointStore.load_or_create(
         ctx.paths.artifact_path("tts_segments.v1.json"),
         stage=StageName.TTS.value,
         segment_ids=segment_ids,
+        planner_version=PLANNER_VERSION,
+        input_checksum=tts_input_checksum,
+        semantic_unit_checksum=str(
+            cue_payload.get("semantic_unit_checksum")
+            or _semantic_unit_checksum([
+                {
+                    "semantic_unit_id": unit_id,
+                    "start_ms": cue.get("start_ms", 0),
+                    "end_ms": cue.get("end_ms", 0),
+                    "source_text": cue.get("source_text", ""),
+                }
+                for cue in cues for unit_id in cue.get("semantic_unit_ids", [cue.get("cue_id")])
+            ])
+        ),
     )
     checkpoint.invalidate_missing_artifacts(ctx.paths.root)
     checkpoint.save()
@@ -2151,7 +2606,7 @@ def run_tts(
     if crash_stage == StageName.TTS.value and crash_after_segments == 0:
         raise RuntimeError("simulated crash at tts after 0 segments")
 
-    manifest_path = ctx.paths.artifact_path("tts_manifest.v1.json")
+    manifest_path = ctx.paths.artifact_path("tts_manifest.v2.json")
     existing_rows = list(read_json(manifest_path).get("segments", [])) if manifest_path.exists() else []
     existing_by_id = {str(row["segment_id"]): row for row in existing_rows}
 
@@ -2214,6 +2669,8 @@ def run_tts(
                     semantic_max_cer=tts_config.semantic_max_cer,
                     semantic_min_token_recall=tts_config.semantic_min_token_recall,
                     semantic_retry_attempts=tts_config.semantic_retry_attempts,
+                    allow_timing_overflow=segment.get("tts_manual_action") == "accept_overflow",
+                    allow_destructive_omit=segment.get("tts_manual_action") == "destructive_omit",
                     next_segment_start_ms=(
                         int(segments[index + 1]["start_ms"]) + tts_config.start_delay_ms
                         if index + 1 < len(segments) else duration_ms
@@ -2224,7 +2681,15 @@ def run_tts(
 
         def save_manifest() -> None:
             ordered_rows = [rows_by_id[segment_id] for segment_id in segment_ids if segment_id in rows_by_id]
-            write_json_atomic(manifest_path, {"schema_version": "1.0", "segments": ordered_rows})
+            payload = {
+                "schema_version": "2.0",
+                "planner_version": PLANNER_VERSION,
+                "input_checksum": tts_input_checksum,
+                "cue_set_checksum": _cue_set_checksum(cues),
+                "segments": ordered_rows,
+            }
+            write_json_atomic(manifest_path, payload)
+            write_json_atomic(ctx.paths.artifact_path("tts_manifest.v1.json"), {"schema_version": "1.0", "segments": ordered_rows})
 
         manual_failures: list[tuple[dict[str, object], dict[str, object], BaseException]] = []
 
@@ -2260,6 +2725,8 @@ def run_tts(
                 row["display_text"] = _tts_display_text_for_segment(segment)
                 row["spoken_text"] = _tts_text_for_segment(segment)
                 row["parent_segment_ids"] = list(segment.get("parent_segment_ids", []))
+                if segment.get("tts_manual_action"):
+                    row["manual_decision"] = str(segment["tts_manual_action"])
                 rows_by_id[cue_id] = row
                 _save_tts_completed_row(ctx, row)
                 checkpoint.mark(cue_id, StageStatus.COMPLETED, artifact=str(row["audio_path"]))
@@ -2321,21 +2788,34 @@ def run_tts(
                 )
                 if decision.action in {"fail", "quit"}:
                     raise RuntimeError(f"{cue_id}: manual TTS review {decision.action}") from failed_error
-                if decision.action not in {"edit", "silence"}:
+                if decision.action == "retry":
+                    rows_by_id.pop(cue_id, None)
+                    checkpoint.mark(cue_id, StageStatus.PENDING)
+                    checkpoint.save()
+                    save_manifest()
+                    continue
+                if decision.action not in {"edit", "accept_overflow", "destructive_omit"}:
                     raise RuntimeError(f"{cue_id}: unsupported manual TTS review action {decision.action!r}") from failed_error
+                decision_display_text = (
+                    decision.display_text if decision.action == "edit" else _tts_display_text_for_segment(failed_segment)
+                )
+                decision_spoken_text = (
+                    decision.spoken_text if decision.action == "edit" else _tts_text_for_segment(failed_segment)
+                )
                 save_tts_interactive_override(
                     ctx.paths,
                     cue_id=cue_id,
                     action=decision.action,
-                    display_text=decision.display_text,
-                    spoken_text=decision.spoken_text,
+                    display_text=decision_display_text,
+                    spoken_text=decision_spoken_text,
+                    cue_set_checksum=_cue_set_checksum(cues),
                 )
                 _apply_tts_override(
                     failed_segment,
                     {
                         "action": decision.action,
-                        "display_text": decision.display_text,
-                        "spoken_text": decision.spoken_text,
+                        "display_text": decision_display_text,
+                        "spoken_text": decision_spoken_text,
                     },
                 )
                 rows_by_id.pop(cue_id, None)
@@ -2352,6 +2832,8 @@ def run_tts(
             display_text = _tts_display_text_for_segment(segment)
             row["final_text"] = spoken_text
             row["final_text_chars"] = len(spoken_text)
+            row["original_text"] = spoken_text
+            row["compression_ratio"] = 1.0
             row["display_text"] = display_text
             row["spoken_text"] = spoken_text
             row["semantic_metrics"] = {
@@ -2372,7 +2854,10 @@ def run_tts(
             write_json_atomic(
                 manifest_path,
                 {
-                    "schema_version": "1.0",
+                    "schema_version": "2.0",
+                    "planner_version": PLANNER_VERSION,
+                    "input_checksum": tts_input_checksum,
+                    "cue_set_checksum": _cue_set_checksum(cues),
                     "segments": [rows_by_id[item_id] for item_id in segment_ids if item_id in rows_by_id],
                 },
             )
@@ -2387,6 +2872,7 @@ def run_tts(
                 raise RuntimeError(f"simulated crash at tts after {index + 1} segments")
 
     tts_segments = [rows_by_id[segment_id] for segment_id in segment_ids]
+    _validate_intra_sentence_tts_gaps(cues, tts_segments)
 
     mix_audio_path = ctx.paths.tts_dir / "mix.wav"
     assemble_commentary_track(
@@ -2406,10 +2892,27 @@ def run_tts(
     publisher.publish_json(
         stage=StageName.TTS,
         name="tts_manifest",
-        filename="tts_manifest.v1.json",
-        payload={"schema_version": "1.0", "segments": tts_segments},
+        filename="tts_manifest.v2.json",
+        payload={
+            "schema_version": "2.0",
+            "planner_version": PLANNER_VERSION,
+            "input_checksum": tts_input_checksum,
+            "cue_set_checksum": _cue_set_checksum(cues),
+            "segments": tts_segments,
+        },
+        version=2,
+        schema_version="2.0",
         done=len(segments),
         total=len(segments),
+    )
+    publisher.publish_json(
+        stage=StageName.TTS,
+        name="tts_manifest",
+        filename="tts_manifest.v1.json",
+        payload={"schema_version": "1.0", "segments": tts_segments},
+        version=1,
+        schema_version="1.0",
+        status=StageStatus.RUNNING,
     )
     publisher.publish_json(
         stage=StageName.TTS,
@@ -2422,8 +2925,29 @@ def run_tts(
     return mix_audio_path
 
 
+def _validate_intra_sentence_tts_gaps(
+    cues: list[dict[str, object]], rows: list[dict[str, object]], *, tolerance_ms: int = 300
+) -> None:
+    row_by_id = {str(row.get("cue_id") or row.get("segment_id")): row for row in rows}
+    for left, right in zip(cues, cues[1:]):
+        shared_sentences = set(left.get("sentence_ids", [])) & set(right.get("sentence_ids", []))
+        if not shared_sentences:
+            continue
+        left_row = row_by_id.get(str(left["cue_id"]))
+        right_row = row_by_id.get(str(right["cue_id"]))
+        if left_row is None or right_row is None:
+            continue
+        source_gap = max(0, int(right["start_ms"]) - int(left["end_ms"]))
+        rendered_gap = max(0, int(right_row["target_start_ms"]) - int(left_row["target_end_ms"]))
+        if rendered_gap > source_gap + tolerance_ms:
+            raise RuntimeError(
+                f"{right['cue_id']}: tts_intra_sentence_gap_review_required "
+                f"source_gap_ms={source_gap} rendered_gap_ms={rendered_gap} tolerance_ms={tolerance_ms}"
+            )
+
+
 def _tts_text_for_segment(segment: dict[str, object]) -> str:
-    if segment.get("tts_manual_action") == "silence":
+    if segment.get("tts_manual_action") == "destructive_omit":
         return ""
     if "spoken_text" in segment:
         return str(segment.get("spoken_text") or "")
@@ -2431,7 +2955,7 @@ def _tts_text_for_segment(segment: dict[str, object]) -> str:
 
 
 def _tts_display_text_for_segment(segment: dict[str, object]) -> str:
-    if segment.get("tts_manual_action") == "silence":
+    if segment.get("tts_manual_action") == "destructive_omit":
         return ""
     if "display_text" in segment:
         return str(segment.get("display_text") or "")
@@ -2439,7 +2963,10 @@ def _tts_display_text_for_segment(segment: dict[str, object]) -> str:
 
 
 def _apply_tts_overrides(ctx: StageContext, segments: list[dict[str, object]]) -> None:
-    overrides = load_tts_interactive_overrides(ctx.paths)
+    overrides = load_tts_interactive_overrides(
+        ctx.paths,
+        expected_cue_set_checksum=_cue_set_checksum(segments),
+    )
     for segment in segments:
         override = overrides.get(str(segment["segment_id"]))
         if override is not None:
@@ -2488,7 +3015,7 @@ def run_mixing(ctx: StageContext, copied_input: Path, tts_audio: Path, duration_
         )
         ctx.ffmpeg.burn_in_subtitles(muxed_video, subtitle_ass_path, output_video)
     qa_path = ctx.paths.output_dir / f"{copied_input.stem}_vi.qa.json"
-    tts_manifest_path = ctx.paths.artifact_path("tts_manifest.v1.json")
+    tts_manifest_path = ctx.paths.artifact_path("tts_manifest.v2.json")
     tts_manifest = read_json(tts_manifest_path) if tts_manifest_path.exists() else {"segments": []}
     tts_segments = list(tts_manifest.get("segments", []))
     glossary_terms = list(ctx.artifact_json("glossary.locked.json").get("terms", []))

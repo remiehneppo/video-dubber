@@ -10,6 +10,10 @@ def test_glossary_and_translation_assets_exist_and_are_valid_json() -> None:
         root / "schemas" / "glossary.schema.json",
         root / "schemas" / "translated.v2.schema.json",
         root / "schemas" / "dubbing_cues.v2.schema.json",
+        root / "schemas" / "source_sentences.v2.schema.json",
+        root / "schemas" / "dubbing_cues.v3.schema.json",
+        root / "schemas" / "translated.v3.schema.json",
+        root / "schemas" / "tts_manifest.v2.schema.json",
     ]
 
     for schema_path in schema_paths:
