@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from copy import deepcopy
+
 import asyncio
 import hashlib
 import json
@@ -13,7 +15,7 @@ from pathlib import Path
 from dubber.asr.timestamps import NormalizedASRTimestamps, TimestampUnit, normalize_asr_timestamps
 from dubber.asr.word_chunk_payloads import build_asr_word_chunk_payloads
 from dubber.audio.vad import VadConfig as AudioVadConfig, detect_segments
-from dubber.core.enums import StageName, StageStatus
+from dubber.core.enums import JobStatus, StageName, StageStatus
 from dubber.core.concurrency import TaskCompletion, run_bounded
 from dubber.core.io import read_json, write_json_atomic
 from dubber.domain.profiles import (
@@ -1194,6 +1196,53 @@ def run_glossary(ctx: StageContext, *, glossary_review: bool) -> bool:
     return False
 
 
+def _source_plan_input_checksum(transcript: dict[str, object], ctx: StageContext) -> str:
+    payload = {
+        "planner_version": PLANNER_VERSION,
+        "segments": transcript.get("segments", []),
+        "dubbing_cues": vars(ctx.config.dubbing_cues),
+        "provider_mode": ctx.provider_mode,
+        "llm": {
+            "provider": ctx.config.llm_service.provider,
+            "base_url": ctx.config.llm_service.base_url,
+            "model": ctx.config.llm_service.model,
+        },
+    }
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _load_persisted_source_plan(
+    ctx: StageContext,
+    expected_input_checksum: str,
+) -> list[dict[str, object]] | None:
+    path = ctx.paths.artifact_path("source_sentences.v2.json")
+    if not path.exists():
+        return None
+    try:
+        payload = read_json(path)
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict) or str(payload.get("planner_version", "")) != PLANNER_VERSION:
+        return None
+    stored_input_checksum = str(payload.get("input_checksum", "")).strip()
+    if stored_input_checksum and stored_input_checksum != expected_input_checksum:
+        return None
+    if not stored_input_checksum and not (
+        ctx.store.state.status == JobStatus.WAITING_REVIEW
+        and ctx.store.state.current_stage == StageName.TRANSLATION
+    ):
+        return None
+    semantic_units = payload.get("semantic_units")
+    if not isinstance(semantic_units, list) or not all(isinstance(unit, dict) for unit in semantic_units):
+        return None
+    stored_semantic_checksum = str(payload.get("semantic_unit_checksum", "")).strip()
+    if stored_semantic_checksum and stored_semantic_checksum != _semantic_unit_checksum(semantic_units):
+        return None
+    return deepcopy(semantic_units)
+
+
 def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) -> bool:
     domain = _effective_domain(ctx)
     profile = _effective_domain_profile(ctx)
@@ -1201,11 +1250,14 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
     glossary = ctx.artifact_json("glossary.locked.json")
     publisher = StageArtifacts(ctx.paths, ctx.store, ctx.manifest)
     cue_config = ctx.config.dubbing_cues
-    source_sentences = build_source_sentences(
-        transcript["segments"],
-        max_duration_ms=cue_config.max_duration_ms,
-        boundary_selector=_boundary_selector(ctx),
-    ) or list(transcript["segments"])
+    planner_input_checksum = _source_plan_input_checksum(transcript, ctx)
+    source_sentences = _load_persisted_source_plan(ctx, planner_input_checksum)
+    if source_sentences is None:
+        source_sentences = build_source_sentences(
+            transcript["segments"],
+            max_duration_ms=cue_config.max_duration_ms,
+            boundary_selector=_boundary_selector(ctx),
+        ) or list(transcript["segments"])
     cues = build_dubbing_cues(
         source_sentences,
         target_duration_ms=cue_config.target_duration_ms,
@@ -1219,6 +1271,8 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
         payload={
             "schema_version": "2.0",
             "planner_version": PLANNER_VERSION,
+            "input_checksum": planner_input_checksum,
+            "semantic_unit_checksum": _semantic_unit_checksum(source_sentences),
             "semantic_units": source_sentences,
             "sentences": source_sentences,
         },
@@ -1857,7 +1911,7 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
             payload={
                 "schema_version": "1.0",
                 "domain_profile": profile.artifact_id,
-                "cue_set_checksum": _cue_set_checksum(cues),
+                "cue_set_checksum": _review_cue_set_checksum(cues),
                 "status": "required",
                 "review_scope": "high_risk_cues",
                 "cues": review_items,
@@ -1913,12 +1967,15 @@ def _dubbing_cue_v2(cue: dict[str, object]) -> dict[str, object]:
 def _review_required_items(cues: list[dict[str, object]]) -> list[dict[str, object]]:
     items: list[dict[str, object]] = []
     for cue in cues:
-        if cue.get("review_status") == "locked":
-            continue
         normalization_edits = list(cue.get("normalization_edits", []))
         normalization_suggestions = list(cue.get("normalization_suggestions", []))
         risk_flags = list(cue.get("risk_flags", []))
         high_risk_flags = [flag for flag in risk_flags if flag in _HIGH_RISK_CUE_FLAGS]
+        review_trigger_ids = _review_trigger_ids(
+            normalization_edits,
+            normalization_suggestions,
+            high_risk_flags,
+        )
         protected_errors = [
             str(error)
             for error in cue.get("translation_protected_span_errors", [])
@@ -1929,6 +1986,18 @@ def _review_required_items(cues: list[dict[str, object]]) -> list[dict[str, obje
             for error in cue.get("translation_spoken_text_errors", [])
             if str(error).strip()
         ]
+        approved_trigger_ids = {
+            str(trigger_id)
+            for trigger_id in cue.get("_approved_review_trigger_ids", [])
+            if str(trigger_id).strip()
+        }
+        if (
+            cue.get("review_status") == "locked"
+            and not protected_errors
+            and not spoken_text_errors
+            and set(review_trigger_ids).issubset(approved_trigger_ids)
+        ):
+            continue
         if (
             not normalization_edits
             and not normalization_suggestions
@@ -1960,6 +2029,7 @@ def _review_required_items(cues: list[dict[str, object]]) -> list[dict[str, obje
             "normalization_edits": normalization_edits,
             "normalization_suggestions": normalization_suggestions,
             "risk_flags": risk_flags,
+            "review_trigger_ids": review_trigger_ids,
             "review_overrides": {
                 "source_text_normalized": str(cue.get("source_text", "")),
                 "display_text": str(cue.get("display_text") or cue.get("translated_text") or ""),
@@ -1975,6 +2045,24 @@ def _review_required_items(cues: list[dict[str, object]]) -> list[dict[str, obje
             item["error"] = "; ".join(spoken_text_errors)
         items.append(item)
     return sorted(items, key=_review_item_sort_key)
+
+
+def _review_trigger_ids(
+    normalization_edits: list[object],
+    normalization_suggestions: list[object],
+    high_risk_flags: list[object],
+) -> list[str]:
+    trigger_ids = {f"risk:{flag}" for flag in high_risk_flags if str(flag).strip()}
+    for prefix, values in (
+        ("normalization_edit", normalization_edits),
+        ("normalization_suggestion", normalization_suggestions),
+    ):
+        for value in values:
+            fingerprint = hashlib.sha256(
+                json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            trigger_ids.add(f"{prefix}:{fingerprint}")
+    return sorted(trigger_ids)
 
 
 def _review_item_sort_key(item: dict[str, object]) -> tuple[int, int, str]:
@@ -2103,7 +2191,7 @@ def _publish_translation_error_review_required(
         payload={
             "schema_version": "1.0",
             "domain_profile": profile.artifact_id,
-            "cue_set_checksum": _cue_set_checksum(cues),
+            "cue_set_checksum": _review_cue_set_checksum(cues),
             "status": "required",
             "review_scope": "translation_error",
             "cues": [review_item],
@@ -2123,9 +2211,7 @@ def _locked_review_overrides_by_cue_id(
     locked_profile = str(review_locked.get("domain_profile", "")).strip()
     if locked_profile and domain_profile and locked_profile != domain_profile:
         return {}
-    expected_checksum = str(review_locked.get("cue_set_checksum", "")).strip()
-    if expected_checksum and expected_checksum != _cue_set_checksum(cues):
-        return {}
+    checksum_matches = _review_lock_matches_cues(review_locked, cues)
     locked_items = review_locked.get("cues", [])
     if not isinstance(locked_items, list):
         return {}
@@ -2133,7 +2219,7 @@ def _locked_review_overrides_by_cue_id(
     for item in locked_items:
         if not isinstance(item, dict):
             continue
-        cue_id = str(item.get("cue_id", ""))
+        cue_id = str(item.get("cue_id", "")) if checksum_matches else _legacy_review_item_current_cue_id(item, cues)
         overrides = item.get("review_overrides", item)
         if cue_id and isinstance(overrides, dict):
             result[cue_id] = dict(overrides)
@@ -2210,13 +2296,17 @@ def _apply_review_locked(
     locked_profile = str(review_locked.get("domain_profile", "")).strip()
     if locked_profile and domain_profile and locked_profile != domain_profile:
         return
-    expected_checksum = str(review_locked.get("cue_set_checksum", "")).strip()
-    if expected_checksum and expected_checksum != _cue_set_checksum(cues):
-        return
+    checksum_matches = _review_lock_matches_cues(review_locked, cues)
     locked_items = review_locked.get("cues", [])
     if not isinstance(locked_items, list):
         return
-    by_id = {str(item.get("cue_id")): item for item in locked_items if isinstance(item, dict)}
+    by_id: dict[str, dict[str, object]] = {}
+    for item in locked_items:
+        if not isinstance(item, dict):
+            continue
+        cue_id = str(item.get("cue_id", "")) if checksum_matches else _legacy_review_item_current_cue_id(item, cues)
+        if cue_id:
+            by_id[cue_id] = item
     timing_updates: dict[str, tuple[int, int]] = {}
     for index, cue in enumerate(cues):
         item = by_id.get(str(cue["cue_id"]))
@@ -2247,6 +2337,12 @@ def _apply_review_locked(
             )
             _validate_review_timing_override(cues, index, start_ms, end_ms)
             timing_updates[str(cue["cue_id"])] = (start_ms, end_ms)
+        approved_trigger_ids = item.get("review_trigger_ids", [])
+        cue["_approved_review_trigger_ids"] = (
+            [str(trigger_id) for trigger_id in approved_trigger_ids if str(trigger_id).strip()]
+            if isinstance(approved_trigger_ids, list)
+            else []
+        )
         cue["review_status"] = "locked"
     for cue in cues:
         update = timing_updates.get(str(cue["cue_id"]))
@@ -2273,6 +2369,79 @@ def _cue_set_checksum(cues: list[dict[str, object]]) -> str:
     return hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+
+
+def _review_cue_set_checksum(cues: list[dict[str, object]]) -> str:
+    payload = [
+        {
+            "cue_id": str(cue.get("cue_id", "")),
+            "start_ms": int(cue.get("start_ms", 0)),
+            "end_ms": int(cue.get("end_ms", 0)),
+            "source_text": str(cue.get("source_text", "")),
+            "semantic_unit_ids": [str(item) for item in cue.get("semantic_unit_ids", [])],
+        }
+        for cue in cues
+    ]
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _review_lock_matches_cues(
+    review_locked: dict[str, object],
+    cues: list[dict[str, object]],
+) -> bool:
+    expected_checksum = str(review_locked.get("cue_set_checksum", "")).strip()
+    if not expected_checksum:
+        return True
+    return expected_checksum in {_review_cue_set_checksum(cues), _cue_set_checksum(cues)}
+
+
+def _legacy_review_item_matches_cue(
+    item: dict[str, object],
+    cue: dict[str, object] | None,
+) -> bool:
+    # v1 locks included model-generated translations in the set checksum. Reuse
+    # each reviewed cue independently only while its stable identity is intact.
+    if cue is None:
+        return False
+    overrides = item.get("review_overrides", item)
+    if not isinstance(overrides, dict):
+        return False
+    reviewed_source = str(overrides.get("source_text_normalized", "")).strip()
+    if reviewed_source and reviewed_source != str(cue.get("source_text", "")).strip():
+        return False
+    for field in ("start_ms", "end_ms"):
+        if field not in overrides:
+            continue
+        try:
+            if int(overrides[field]) != int(cue.get(field, 0)):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _legacy_review_item_current_cue_id(
+    item: dict[str, object],
+    cues: list[dict[str, object]],
+) -> str:
+    locked_cue_id = str(item.get("cue_id", ""))
+    cues_by_id = {str(cue.get("cue_id", "")): cue for cue in cues}
+    same_id_cue = cues_by_id.get(locked_cue_id)
+    if _legacy_review_item_matches_cue(item, same_id_cue):
+        return locked_cue_id
+
+    overrides = item.get("review_overrides", item)
+    if not isinstance(overrides, dict):
+        return ""
+    reviewed_source = str(overrides.get("source_text_normalized", "")).strip()
+    if not reviewed_source or "start_ms" not in overrides or "end_ms" not in overrides:
+        return ""
+    matches = [cue for cue in cues if _legacy_review_item_matches_cue(item, cue)]
+    if len(matches) != 1:
+        return ""
+    return str(matches[0].get("cue_id", ""))
 
 
 def _translation_input_checksum(

@@ -29,6 +29,7 @@
           "normalization_edits": {"type": "array", "items": {"type": "object"}},
           "normalization_suggestions": {"type": "array", "items": {"type": "object"}},
           "risk_flags": {"type": "array", "items": {"type": "string"}},
+          "review_trigger_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
           "review_overrides": {"$ref": "#/$defs/review_overrides"}
         }
       }

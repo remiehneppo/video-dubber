@@ -107,6 +107,8 @@ def test_web_api_gets_and_locks_review_for_nested_job(tmp_path: Path) -> None:
     )
     required = {
         "schema_version": "1.0",
+        "domain_profile": "generic@1",
+        "cue_set_checksum": "a" * 64,
         "status": "required",
         "review_scope": "high_risk_cues",
         "cues": [
@@ -117,6 +119,7 @@ def test_web_api_gets_and_locks_review_for_nested_job(tmp_path: Path) -> None:
                 "display_text": "độ dày dr",
                 "spoken_text": "độ dày d r",
                 "protected_spans": [],
+                "review_trigger_ids": ["risk:semantic_validation_failed"],
                 "review_overrides": {"spoken_text": "độ dày d r"},
             }
         ],
@@ -154,6 +157,9 @@ def test_web_api_gets_and_locks_review_for_nested_job(tmp_path: Path) -> None:
     assert locked.status_code == 200
     assert locked.json()["status"] == "locked"
     saved = json.loads((artifacts / "review.locked.json").read_text(encoding="utf-8"))
+    assert saved["domain_profile"] == "generic@1"
+    assert saved["cue_set_checksum"] == "a" * 64
+    assert saved["cues"][0]["review_trigger_ids"] == ["risk:semantic_validation_failed"]
     assert saved["cues"][0]["review_overrides"]["spoken_text"] == "độ dày d r"
     assert saved["cues"][0]["review_overrides"]["start_ms"] == 120
     assert saved["cues"][0]["review_overrides"]["end_ms"] == 1880

@@ -108,7 +108,13 @@ class TerminalReviewSession:
                     return None
                 print("  enter e or q" if has_error else "  enter a, e, or q", file=self.stdout)
 
-            lock["cues"].append({"cue_id": cue_id, "review_overrides": overrides})
+            lock_item: dict[str, object] = {"cue_id": cue_id, "review_overrides": overrides}
+            review_trigger_ids = cue.get("review_trigger_ids")
+            if isinstance(review_trigger_ids, list):
+                lock_item["review_trigger_ids"] = [
+                    str(trigger_id) for trigger_id in review_trigger_ids if str(trigger_id).strip()
+                ]
+            lock["cues"].append(lock_item)
             print(file=self.stdout)
         return lock
 

@@ -106,7 +106,9 @@ def create_app(workspace_dir: str | Path = "workspace") -> FastAPI:
     def lock_job_review(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         job_dir = _job_dir(workspace, job_id)
         _ensure_job_exists(job_dir)
-        locked = _review_locked_payload(payload)
+        required_path = job_dir / "artifacts" / "review.required.json"
+        required = read_json(required_path) if required_path.exists() else {}
+        locked = _review_locked_payload(payload, required=required if isinstance(required, dict) else {})
         locked_path = job_dir / "artifacts" / "review.locked.json"
         write_json_atomic(locked_path, locked)
         return {
@@ -141,10 +143,16 @@ def _read_job_state(workspace: Path, job_id: str) -> dict[str, Any]:
     return read_json(job_dir / "job_state.json")
 
 
-def _review_locked_payload(payload: dict[str, Any]) -> dict[str, Any]:
+def _review_locked_payload(payload: dict[str, Any], *, required: dict[str, Any]) -> dict[str, Any]:
     cues = payload.get("cues")
     if not isinstance(cues, list) or not cues:
         raise HTTPException(status_code=400, detail="Review lock must include a non-empty cues array")
+    required_cues = required.get("cues", [])
+    required_by_id = {
+        str(cue.get("cue_id", "")): cue
+        for cue in required_cues
+        if isinstance(cue, dict) and str(cue.get("cue_id", ""))
+    } if isinstance(required_cues, list) else {}
     locked_cues: list[dict[str, Any]] = []
     for index, cue in enumerate(cues):
         if not isinstance(cue, dict):
@@ -171,15 +179,26 @@ def _review_locked_payload(payload: dict[str, Any]) -> dict[str, Any]:
             allowed_overrides["protected_spans"] = overrides["protected_spans"]
         if not allowed_overrides:
             raise HTTPException(status_code=400, detail=f"Review cue {cue_id} has no supported overrides")
-        locked_cues.append({
+        locked_cue = {
             "cue_id": cue_id,
             "review_overrides": allowed_overrides,
-        })
-    return {
+        }
+        required_cue = required_by_id.get(cue_id, {})
+        review_trigger_ids = required_cue.get("review_trigger_ids", [])
+        if isinstance(review_trigger_ids, list):
+            locked_cue["review_trigger_ids"] = [
+                str(trigger_id) for trigger_id in review_trigger_ids if str(trigger_id).strip()
+            ]
+        locked_cues.append(locked_cue)
+    locked: dict[str, Any] = {
         "schema_version": str(payload.get("schema_version") or "1.0"),
         "status": "locked",
         "cues": locked_cues,
     }
+    for field in ("domain_profile", "review_scope", "cue_set_checksum"):
+        if field in required and required[field] is not None:
+            locked[field] = required[field]
+    return locked
 
 
 app = create_app(os.environ.get("VIDEO_DUBBER_WORKSPACE", "workspace"))

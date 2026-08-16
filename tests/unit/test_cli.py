@@ -207,6 +207,7 @@ def test_resume_auto_reviews_waiting_review_job(
                 "display_text": "đồ thị theo thời gian bình phương",
                 "spoken_text": "đồ thị theo thời gian bình phương",
                 "protected_spans": [],
+                "review_trigger_ids": ["risk:semantic_validation_failed"],
                 "review_overrides": {
                     "source_text_normalized": "The graph is t squared.",
                     "display_text": "đồ thị theo thời gian bình phương",
@@ -237,6 +238,7 @@ def test_resume_auto_reviews_waiting_review_job(
     assert "action [e=edit, q=quit]:" in output
     locked = json.loads((artifacts / "review.locked.json").read_text(encoding="utf-8"))
     assert locked["status"] == "locked"
+    assert locked["cues"][0]["review_trigger_ids"] == ["risk:semantic_validation_failed"]
     assert locked["cues"][0]["review_overrides"]["display_text"] == "Đồ thị là t²."
     assert locked["cues"][0]["review_overrides"]["spoken_text"] == "Đồ thị là t bình phương."
     assert '"status": "completed"' in output
@@ -598,6 +600,26 @@ def test_tts_from_stage_no_cache_removes_tts_checkpoint_and_overrides(tmp_path: 
     assert not quality_dir.exists()
     reloaded_manifest = ArtifactManifest.load(paths.manifest_file)
     assert reloaded_manifest.get("tts_segments", 1) is None
+
+
+def test_translation_from_stage_no_cache_removes_source_plan(tmp_path: Path) -> None:
+    paths = WorkspacePaths.create(tmp_path / "workspace", "job_translation_no_cache")
+    store = CheckpointStore.create(
+        paths.job_state_file,
+        job_id="job_translation_no_cache",
+        input_file=Path("input/a.mp4"),
+    )
+    manifest = ArtifactManifest.create("job_translation_no_cache", paths.manifest_file)
+    source_plan = paths.artifact_path("source_sentences.v2.json")
+    translation_checkpoint = paths.artifact_path("translation_blocks.v1.json")
+    source_plan.write_text("{}", encoding="utf-8")
+    translation_checkpoint.write_text("{}", encoding="utf-8")
+    ctx = JobManager()._context(paths, store, manifest, None)
+
+    JobManager()._invalidate_from(ctx, StageName.TRANSLATION, preserve_checkpoints=False, no_cache=True)
+
+    assert not source_plan.exists()
+    assert not translation_checkpoint.exists()
 
 
 def test_resume_no_cache_defaults_to_tts_for_completed_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

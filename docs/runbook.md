@@ -75,7 +75,11 @@ locked = {
     "schema_version": "1.0",
     "status": "locked",
     "cues": [
-        {"cue_id": cue["cue_id"], "review_overrides": cue.get("review_overrides", {})}
+        {
+            "cue_id": cue["cue_id"],
+            "review_trigger_ids": cue.get("review_trigger_ids", []),
+            "review_overrides": cue.get("review_overrides", {}),
+        }
         for cue in required.get("cues", [])
     ],
 }

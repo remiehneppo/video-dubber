@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+import dubber.pipeline.stages as pipeline_stages
+
 from dubber.core.enums import StageName, StageStatus
 from dubber.core.models import DubberConfig, DubbingCueConfig, ProjectConfig, TranslationConfig, TTSServiceConfig
 from dubber.core.paths import WorkspacePaths
@@ -14,7 +16,10 @@ from dubber.orchestrator.checkpoint_store import CheckpointStore
 from dubber.orchestrator.segment_checkpoint_store import SegmentCheckpointStore
 from dubber.pipeline.stage_context import StageContext
 from dubber.pipeline.stages import (
+    _apply_review_locked,
+    _cue_set_checksum,
     _fallback_glossary_terms_from_text,
+    _review_cue_set_checksum,
     _normalize_glossary_term,
     _review_required_items,
     _translation_input_checksum,
@@ -313,6 +318,29 @@ def test_translation_persists_llm_generated_spoken_text(tmp_path: Path) -> None:
     cues = json.loads(paths.artifact_path("dubbing_cues.v2.json").read_text(encoding="utf-8"))["cues"]
     assert cues[0]["display_text"] == "Đọc dy thật rõ."
     assert cues[0]["spoken_text"] == "Đọc d y thật rõ."
+
+
+def test_translation_resume_reuses_persisted_source_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, ctx = _translation_ctx_for_single_segment(tmp_path, SpokenTranslationLLMProvider())
+    original_planner = pipeline_stages.build_source_sentences
+    planner_calls = 0
+
+    def counting_planner(*args, **kwargs):
+        nonlocal planner_calls
+        planner_calls += 1
+        return original_planner(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline_stages, "build_source_sentences", counting_planner)
+
+    assert run_translation(ctx) is False
+    first_plan = json.loads(paths.artifact_path("source_sentences.v2.json").read_text(encoding="utf-8"))
+    assert run_translation(ctx) is False
+    second_plan = json.loads(paths.artifact_path("source_sentences.v2.json").read_text(encoding="utf-8"))
+
+    assert planner_calls == 1
+    assert second_plan["semantic_units"] == first_plan["semantic_units"]
 
 
 def test_translation_requires_review_when_llm_spoken_text_is_missing(tmp_path: Path) -> None:
@@ -1154,6 +1182,214 @@ def test_translation_locked_review_rejects_overlapping_timeline_override(tmp_pat
 
     with pytest.raises(ValueError, match="overlaps next cue"):
         run_translation(ctx)
+
+
+def test_review_checksum_ignores_model_generated_translation_text() -> None:
+    original = [{
+        "cue_id": "cue_stable",
+        "start_ms": 100,
+        "end_ms": 2100,
+        "source_text": "Stable source text.",
+        "semantic_unit_ids": ["semantic_1"],
+        "display_text": "Bản dịch đầu.",
+        "spoken_text": "Bản dịch đầu.",
+    }]
+    retried = [{**original[0], "display_text": "Bản dịch khác.", "spoken_text": "Bản dịch khác."}]
+
+    assert _review_cue_set_checksum(original) == _review_cue_set_checksum(retried)
+    assert _cue_set_checksum(original) != _cue_set_checksum(retried)
+
+
+def test_review_lock_reopens_for_new_high_risk_trigger() -> None:
+    original = [{
+        "cue_id": "cue_stable",
+        "start_ms": 100,
+        "end_ms": 2100,
+        "source_text": "Stable source text.",
+        "semantic_unit_ids": ["semantic_1"],
+        "risk_flags": [],
+    }]
+    locked = {
+        "cue_set_checksum": _review_cue_set_checksum(original),
+        "cues": [{
+            "cue_id": "cue_stable",
+            "review_trigger_ids": [],
+            "review_overrides": {
+                "source_text_normalized": "Stable source text.",
+                "display_text": "Bản dịch đã duyệt.",
+                "start_ms": 100,
+                "end_ms": 2100,
+            },
+        }],
+    }
+    current = [{**original[0], "risk_flags": ["semantic_validation_failed"]}]
+
+    _apply_review_locked(current, locked)
+
+    assert [item["cue_id"] for item in _review_required_items(current)] == ["cue_stable"]
+
+
+def test_review_lock_covers_previously_approved_high_risk_trigger() -> None:
+    cue = {
+        "cue_id": "cue_stable",
+        "start_ms": 100,
+        "end_ms": 2100,
+        "duration_ms": 2000,
+        "source_text": "Stable source text.",
+        "source_text_raw": "Stable source text.",
+        "semantic_unit_ids": ["semantic_1"],
+        "risk_flags": ["semantic_validation_failed"],
+    }
+    required_item = _review_required_items([cue])[0]
+    locked = {
+        "cue_set_checksum": _review_cue_set_checksum([cue]),
+        "cues": [{
+            "cue_id": "cue_stable",
+            "review_trigger_ids": required_item["review_trigger_ids"],
+            "review_overrides": required_item["review_overrides"],
+        }],
+    }
+    current = [dict(cue)]
+
+    _apply_review_locked(current, locked)
+
+    assert _review_required_items(current) == []
+
+
+def test_review_lock_reopens_when_hard_translation_error_persists() -> None:
+    cue = {
+        "cue_id": "cue_stable",
+        "start_ms": 100,
+        "end_ms": 2100,
+        "duration_ms": 2000,
+        "source_text": "Stable source text.",
+        "source_text_raw": "Stable source text.",
+        "semantic_unit_ids": ["semantic_1"],
+        "risk_flags": [],
+        "translation_spoken_text_errors": ["spoken_text is required"],
+    }
+    locked = {
+        "cue_set_checksum": _review_cue_set_checksum([cue]),
+        "cues": [{
+            "cue_id": "cue_stable",
+            "review_trigger_ids": [],
+            "review_overrides": {
+                "source_text_normalized": "Stable source text.",
+                "display_text": "Bản dịch đã duyệt.",
+                "spoken_text": "",
+                "start_ms": 100,
+                "end_ms": 2100,
+            },
+        }],
+    }
+    current = [dict(cue)]
+
+    _apply_review_locked(current, locked)
+
+    assert [item["reason"] for item in _review_required_items(current)] == [
+        "translation_spoken_text_review_required"
+    ]
+
+
+def test_legacy_review_lock_survives_translation_retry_when_source_and_timing_match() -> None:
+    original = [{
+        "cue_id": "cue_stable",
+        "start_ms": 100,
+        "end_ms": 2100,
+        "source_text": "Stable source text.",
+        "semantic_unit_ids": ["semantic_1"],
+        "display_text": "Bản dịch đầu.",
+        "spoken_text": "Bản dịch đầu.",
+    }]
+    retried = [{**original[0], "display_text": "Bản dịch khác.", "spoken_text": "Bản dịch khác."}]
+    legacy_lock = {
+        "schema_version": "1.0",
+        "cue_set_checksum": _cue_set_checksum(original),
+        "cues": [{
+            "cue_id": "cue_stable",
+            "review_overrides": {
+                "source_text_normalized": "Stable source text.",
+                "display_text": "Bản dịch đã duyệt.",
+                "spoken_text": "Bản dịch đã duyệt.",
+                "start_ms": 100,
+                "end_ms": 2100,
+            },
+        }],
+    }
+
+    _apply_review_locked(retried, legacy_lock)
+
+    assert retried[0]["review_status"] == "locked"
+    assert retried[0]["display_text"] == "Bản dịch đã duyệt."
+    assert retried[0]["spoken_text"] == "Bản dịch đã duyệt."
+
+
+def test_legacy_review_lock_applies_matching_items_when_other_cues_changed() -> None:
+    current = [{
+        "cue_id": "cue_stable",
+        "start_ms": 100,
+        "end_ms": 2100,
+        "source_text": "Stable source text.",
+        "display_text": "Bản dịch retry.",
+    }]
+    legacy_lock = {
+        "cue_set_checksum": "legacy-translation-dependent-checksum",
+        "cues": [
+            {
+                "cue_id": "cue_old_stable",
+                "review_overrides": {
+                    "source_text_normalized": "Stable source text.",
+                    "display_text": "Bản dịch đã duyệt.",
+                    "start_ms": 100,
+                    "end_ms": 2100,
+                },
+            },
+            {
+                "cue_id": "cue_removed",
+                "review_overrides": {
+                    "source_text_normalized": "Removed source text.",
+                    "display_text": "Không được áp dụng.",
+                    "start_ms": 2200,
+                    "end_ms": 3200,
+                },
+            },
+        ],
+    }
+
+    _apply_review_locked(current, legacy_lock)
+
+    assert current[0]["review_status"] == "locked"
+    assert current[0]["display_text"] == "Bản dịch đã duyệt."
+
+
+def test_legacy_review_lock_rejects_changed_source() -> None:
+    cues = [{
+        "cue_id": "cue_stable",
+        "start_ms": 100,
+        "end_ms": 2100,
+        "source_text": "New source text.",
+        "semantic_unit_ids": ["semantic_1"],
+        "display_text": "Bản dịch mới.",
+        "spoken_text": "Bản dịch mới.",
+    }]
+    legacy_lock = {
+        "schema_version": "1.0",
+        "cue_set_checksum": "legacy-translation-dependent-checksum",
+        "cues": [{
+            "cue_id": "cue_stable",
+            "review_overrides": {
+                "source_text_normalized": "Old source text.",
+                "display_text": "Bản dịch cũ.",
+                "start_ms": 100,
+                "end_ms": 2100,
+            },
+        }],
+    }
+
+    _apply_review_locked(cues, legacy_lock)
+
+    assert "review_status" not in cues[0]
+    assert cues[0]["display_text"] == "Bản dịch mới."
 
 
 def test_translation_stale_review_lock_does_not_approve_new_high_risk_cue(tmp_path: Path) -> None:

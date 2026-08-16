@@ -6,6 +6,8 @@
   "properties": {
     "schema_version": {"const": "2.0"},
     "planner_version": {"type": "string"},
+    "input_checksum": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}"},
+    "semantic_unit_checksum": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}"},
     "semantic_units": {
       "type": "array",
       "items": {

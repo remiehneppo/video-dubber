@@ -469,6 +469,10 @@ class JobManager:
             path = ctx.paths.artifact_path(filename)
             if path.exists():
                 path.unlink()
+        if StageName.TRANSLATION in affected:
+            source_plan = ctx.paths.artifact_path("source_sentences.v2.json")
+            if source_plan.exists():
+                source_plan.unlink()
         if StageName.TTS in affected:
             for filename in (
                 "tts_interactive_overrides.v1.json",

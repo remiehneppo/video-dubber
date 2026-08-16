@@ -15,6 +15,7 @@
         "required": ["cue_id", "review_overrides"],
         "properties": {
           "cue_id": {"type": "string", "pattern": "^cue_"},
+          "review_trigger_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
           "review_overrides": {"$ref": "#/$defs/review_overrides"}
         }
       }
