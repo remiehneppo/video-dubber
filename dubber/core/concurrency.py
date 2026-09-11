@@ -48,7 +48,12 @@ class ProviderConcurrency:
 
     @staticmethod
     async def _run(semaphore: BoundedSemaphore, operation: Callable[[], Awaitable[R]]) -> R:
-        await asyncio.to_thread(semaphore.acquire)
+        # Do not use asyncio.to_thread() for the acquire: short-lived event
+        # loops created by threaded stage workers wait for the loop's default
+        # executor during shutdown, which can hang behind another worker's
+        # semaphore. Non-blocking polling remains cross-loop safe.
+        while not semaphore.acquire(blocking=False):
+            await asyncio.sleep(0.01)
         try:
             return await operation()
         finally:

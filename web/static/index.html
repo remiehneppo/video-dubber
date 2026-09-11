@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Video Dubber Studio — điều khiển pipeline lồng tiếng Việt">
+  <title>Video Dubber Studio</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/tts-review.css">
+  <link rel="stylesheet" href="/static/workflow.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Bỏ qua đến nội dung</a>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Điều hướng chính">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M5 4v16M9 8v8M13 5v14M17 9v6M21 7v10"/></svg>
+        </span>
+        <span><strong>Video Dubber</strong><small>Studio</small></span>
+      </div>
+      <nav class="nav-list">
+        <button class="nav-item active" data-view="jobs"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M8 4v5"/></svg>Công việc<span class="nav-count" id="nav-job-count">0</span></button>
+        <button class="nav-item" data-view="new-job"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Tạo job mới</button>
+        <button class="nav-item" data-view="review"><svg viewBox="0 0 24 24"><path d="M4 5h16v12H8l-4 4V5Z"/><path d="m9 11 2 2 4-4"/></svg>Cần duyệt<span class="nav-count warning" id="nav-review-count">0</span></button>
+        <button class="nav-item" data-view="batches"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>Batch</button>
+      </nav>
+      <div class="sidebar-foot"><span class="health-dot"></span><span><strong>Video Dubber Studio</strong><small>Lồng tiếng Việt</small></span></div>
+    </aside>
+
+    <main id="main">
+      <header class="topbar">
+        <button class="mobile-menu" id="mobile-menu" aria-label="Mở điều hướng"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+        <div><p class="eyebrow">Vietnamese AI dubbing</p><h1 id="page-title">Công việc</h1></div>
+        <div class="top-actions"><span class="sync-state" id="sync-state" role="status"><span></span><b>Đã đồng bộ</b></span><button class="button primary" data-view="new-job">+ Tạo job</button></div>
+      </header>
+
+      <div class="content">
+        <section class="view active" id="view-jobs" aria-labelledby="page-title">
+          <div class="stats-grid">
+            <article class="stat-card"><span>Tất cả job</span><strong id="stat-total">0</strong><small>trong workspace</small></article>
+            <article class="stat-card"><span>Đang xử lý</span><strong id="stat-running">0</strong><small>pipeline đang chạy</small></article>
+            <article class="stat-card"><span>Cần duyệt</span><strong id="stat-review">0</strong><small>checkpoint chờ bạn</small></article>
+            <article class="stat-card"><span>Hoàn tất</span><strong id="stat-completed">0</strong><small>video sẵn sàng</small></article>
+          </div>
+          <section class="panel">
+            <div class="panel-head">
+              <div><h2>Danh sách công việc</h2><p>Theo dõi từng bước, duyệt nội dung và tải video đầu ra.</p></div>
+              <div class="filters">
+                <label class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg><input id="job-search" aria-label="Tìm công việc" type="search" placeholder="Tìm video hoặc job..." autocomplete="off"></label>
+                <select id="status-filter" aria-label="Lọc trạng thái"><option value="">Mọi trạng thái</option><option value="pending">Đang chờ</option><option value="interrupted">Bị gián đoạn</option><option value="running">Đang chạy</option><option value="waiting_review">Cần duyệt</option><option value="completed">Hoàn tất</option><option value="failed">Thất bại</option></select>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="job-table"><thead><tr><th>Video</th><th>Trạng thái</th><th>Bước hiện tại</th><th>Tiến độ</th><th>Cập nhật</th><th></th></tr></thead><tbody id="jobs-body"></tbody></table>
+              <div class="empty-state" id="jobs-empty" hidden><div class="empty-icon">＋</div><h3>Chưa có công việc</h3><p>Tải video đầu tiên lên để bắt đầu pipeline lồng tiếng.</p><button class="button primary" data-view="new-job">Tạo job đầu tiên</button></div>
+            </div>
+          </section>
+        </section>
+
+        <section class="view" id="view-new-job">
+          <div class="section-intro"><p class="eyebrow">Pipeline mới</p><h2>Tạo bản thuyết minh tiếng Việt</h2><p>Chọn video, cấu hình rồi theo dõi từng bước. Chế độ provider có thể gửi dữ liệu tới dịch vụ đã cấu hình.</p></div>
+          <form id="new-job-form" class="panel form-panel">
+            <div class="step-label"><span>1</span><div><strong>Video nguồn</strong><small>Chọn trực tiếp trên host hoặc tải lên từ thiết bị đang truy cập.</small></div></div>
+            <div class="source-switch" role="tablist" aria-label="Nguồn video">
+              <button type="button" class="source-tab active" data-source-mode="host" role="tab" aria-selected="true">Trên máy chủ</button>
+              <button type="button" class="source-tab" data-source-mode="upload" role="tab" aria-selected="false">Tải lên từ thiết bị</button>
+            </div>
+            <div id="host-source-panel" class="host-source-panel">
+              <div class="source-toolbar">
+                <select id="trusted-root" aria-label="Thư mục tin cậy"></select>
+                <button type="button" class="button" id="source-back" disabled>← Thư mục cha</button>
+                <span id="source-breadcrumb" class="source-breadcrumb">/</span>
+              </div>
+              <div id="source-browser" class="source-browser" aria-live="polite">
+                <div class="skeleton"></div>
+              </div>
+              <div id="source-selection" class="source-selection">Chưa chọn video trên host.</div>
+            </div>
+            <label class="upload-zone" id="upload-zone" hidden>
+              <input id="video-file" type="file" accept="video/*,.mkv,.m4v">
+              <span class="upload-icon"><svg viewBox="0 0 24 24"><path d="M12 16V4m0 0L7 9m5-5 5 5"/><path d="M5 14v5h14v-5"/></svg></span>
+              <strong id="upload-title">Thả video vào đây</strong><span id="upload-subtitle">hoặc nhấp để chọn file từ máy</span>
+            </label>
+            <div class="divider"></div>
+            <div class="step-label"><span>2</span><div><strong>Cấu hình pipeline</strong><small>Mock mode phù hợp để thử nhanh, không gọi provider ngoài.</small></div></div>
+            <div class="form-grid">
+              <label class="field"><span>Chế độ xử lý</span><select id="provider-mode"><option value="mock">Mock — thử nghiệm cục bộ</option><option value="openai_compatible">Provider — xử lý bằng dịch vụ đã cấu hình</option></select></label>
+              <details class="advanced-config"><summary>Cấu hình nâng cao</summary><div class="form-grid"><label class="field"><span>Lĩnh vực</span><input id="domain" placeholder="ai_programming, calculus..."></label>
+              <label class="field"><span>Domain profile</span><input id="domain-profile" placeholder="Để trống dùng cấu hình mặc định"></label>
+              </div></details><label class="check-field"><input id="glossary-review" type="checkbox"><span><strong>Dừng để duyệt thuật ngữ</strong><small>Khuyên dùng với video nhiều thuật ngữ.</small></span></label>
+            </div>
+            <div class="form-actions"><span class="form-status" id="upload-status"></span><button class="button primary large" type="submit">Khởi chạy pipeline <span>→</span></button></div>
+          </form>
+        </section>
+
+        <section class="view" id="view-review">
+          <div class="section-intro row-between"><div><p class="eyebrow">Review checkpoint</p><h2>Duyệt pipeline</h2><p>Duyệt glossary, nội dung bản dịch hoặc xử lý từng audio attempt TTS cần xác nhận thủ công.</p></div><select id="review-job-select" aria-label="Chọn job cần duyệt"></select></div>
+          <div id="review-queue" class="review-list"></div>
+        </section>
+
+        <section class="view" id="view-job">
+          <button class="button" data-view="jobs">← Công việc</button>
+          <div id="job-detail"></div>
+          <section id="job-review" hidden aria-label="Duyệt nội dung">
+            <div id="review-notice" role="status"></div>
+            <div id="review-content" class="review-list"></div>
+          </section>
+        </section>
+        <section class="view" id="view-batches">
+          <div class="section-intro"><p class="eyebrow">Batch processing</p><h2>Các lô xử lý</h2><p>Theo dõi nhiều video dùng chung glossary và cấu hình provider.</p></div>
+          <div class="batch-grid" id="batch-grid"></div>
+        </section>
+      </div>
+    </main>
+  </div>
+  <div class="toast-region" id="toast-region" aria-live="polite"></div>
+</body>
+</html>

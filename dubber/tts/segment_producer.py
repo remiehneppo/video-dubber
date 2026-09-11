@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import shutil
+
 from math import ceil
 from pathlib import Path
 from typing import Any
 
-from dubber.core.io import write_json_atomic
+from dubber.core.io import read_json, write_json_atomic
 from dubber.core.concurrency import ProviderConcurrency
 from dubber.core.paths import WorkspacePaths
 from dubber.domain.profiles import protected_translation_errors
@@ -21,6 +23,7 @@ from dubber.tts.rephrase import (
     rephrase_preservation_errors,
     rephrase_tts_text,
 )
+from dubber.llm.request_executor import LLMRequestExecutor
 from dubber.tts.semantic import SemanticMetrics, compare_tts_transcript
 
 
@@ -76,6 +79,129 @@ async def produce_provider_tts_rows(
     return rows
 
 
+def accept_semantic_tts_attempt(
+    *,
+    paths: WorkspacePaths,
+    segment: dict[str, Any],
+    text: str,
+    accepted_attempt: dict[str, object],
+    max_speedup_ratio: float,
+    next_segment_start_ms: int | None,
+    max_overflow_ms: int,
+    overflow_reserve_ms: int,
+    start_delay_ms: int,
+) -> dict[str, Any]:
+    segment_id = str(segment["segment_id"])
+    audio_path = str(accepted_attempt.get("audio_path") or "")
+    if not audio_path or accepted_attempt.get("semantic_ok") is not False:
+        raise ValueError(f"{segment_id}: tts_semantic_acceptance_invalid")
+    attempt_audio_path = paths.resolve_relative(audio_path)
+    if not attempt_audio_path.is_file():
+        raise ValueError(f"{segment_id}: tts_semantic_acceptance_audio_missing path={audio_path}")
+
+    quality_attempts = [
+        dict(item)
+        for item in accepted_attempt.get("quality_attempts", [])
+        if isinstance(item, dict)
+    ]
+    quality_sidecar: dict[str, Any] = {}
+    if not quality_attempts or not str(accepted_attempt.get("final_text") or ""):
+        quality_path = paths.raw_dir / "tts" / f"{segment_id}.quality.json"
+        if quality_path.exists():
+            quality_sidecar = read_json(quality_path)
+            sidecar_attempts = [
+                dict(item)
+                for item in quality_sidecar.get("quality_attempts", [])
+                if isinstance(item, dict)
+            ]
+            matching_attempt = next(
+                (item for item in sidecar_attempts if str(item.get("audio_path") or "") == audio_path),
+                None,
+            )
+            if matching_attempt is not None:
+                accepted_attempt = {**matching_attempt, **accepted_attempt}
+                quality_attempts = sidecar_attempts
+    final_text = str(accepted_attempt.get("final_text") or quality_sidecar.get("final_text") or text)
+    transcript = str(accepted_attempt.get("asr_transcript") or "")
+    if not transcript or not quality_attempts:
+        raise ValueError(f"{segment_id}: tts_semantic_acceptance_metadata_missing")
+
+    quality_report = TTSQualityReport(
+        ok=bool(accepted_attempt.get("ok", False)),
+        duration_ms=int(accepted_attempt.get("duration_ms", 0)),
+        rms=float(accepted_attempt.get("rms", 0.0)),
+        peak=int(accepted_attempt.get("peak", 0)),
+        clipped_sample_ratio=float(accepted_attempt.get("clipped_sample_ratio", 0.0)),
+        leading_silence_ms=int(accepted_attempt.get("leading_silence_ms", 0)),
+        trailing_silence_ms=int(accepted_attempt.get("trailing_silence_ms", 0)),
+        max_internal_silence_ms=int(accepted_attempt.get("max_internal_silence_ms", 0)),
+        warnings=[str(item) for item in accepted_attempt.get("warnings", [])],
+    )
+    if not quality_report.ok or quality_report.duration_ms <= 0:
+        raise ValueError(f"{segment_id}: tts_semantic_acceptance_audio_quality_invalid")
+
+    overflow_budget_ms = _overflow_budget_ms(
+        segment,
+        next_segment_start_ms,
+        max_overflow_ms=max_overflow_ms,
+        overflow_reserve_ms=overflow_reserve_ms,
+        start_delay_ms=start_delay_ms,
+    )
+    available_ms = int(segment["duration_ms"]) + overflow_budget_ms
+    required_speedup_ratio = quality_report.duration_ms / max(1, available_ms)
+    if required_speedup_ratio > max_speedup_ratio:
+        raise ValueError(
+            f"{segment_id}: tts_duration_exceeds_max_speedup "
+            f"duration_ms={quality_report.duration_ms} target_window_ms={available_ms} "
+            f"required_speedup_ratio={required_speedup_ratio:.3f} "
+            f"max_speedup_ratio={max_speedup_ratio:.3f}"
+        )
+
+    normalized_metrics = compare_tts_transcript(final_text, transcript)
+    semantic_metrics = SemanticMetrics(
+        expected_text=normalized_metrics.expected_text,
+        transcript=normalized_metrics.transcript,
+        cer=float(accepted_attempt.get("cer", normalized_metrics.cer)),
+        token_recall=float(accepted_attempt.get("token_recall", normalized_metrics.token_recall)),
+    )
+    raw_audio_path = paths.tts_dir / f"{segment_id}.raw.wav"
+    shutil.copy2(attempt_audio_path, raw_audio_path)
+    row = _align_segment(
+        paths=paths,
+        segment=segment,
+        raw_audio_path=raw_audio_path,
+        tts_duration_ms=quality_report.duration_ms,
+        provider_metadata={
+            **dict(accepted_attempt.get("provider_metadata", {})),
+            "manual_accept_semantic": True,
+            "accepted_attempt_audio_path": audio_path,
+        },
+        quality_report=quality_report,
+        quality_attempts=quality_attempts,
+        synthesis_attempts=int(accepted_attempt.get("attempt", len(quality_attempts))),
+        rephrase_attempts=0,
+        final_text=final_text,
+        source_text=text,
+        max_speedup_ratio=max_speedup_ratio,
+        max_overflow_ms=overflow_budget_ms,
+        start_delay_ms=start_delay_ms,
+        semantic_metrics=semantic_metrics,
+    )
+    write_json_atomic(
+        paths.raw_dir / "tts" / f"{segment_id}.quality.json",
+        {
+            "schema_version": "1.0",
+            "cue_id": segment_id,
+            "status": "completed",
+            "final_text": final_text,
+            "quality_attempts": quality_attempts,
+            "manual_decision": "accept_semantic",
+        },
+    )
+    return row
+
+
+
 async def produce_provider_tts_segment(
     *,
     paths: WorkspacePaths,
@@ -105,6 +231,7 @@ async def produce_provider_tts_segment(
     allow_timing_overflow: bool = False,
     allow_destructive_omit: bool = False,
     concurrency: ProviderConcurrency | None = None,
+    llm_request_executor: LLMRequestExecutor | None = None,
 ) -> dict[str, Any]:
     segment_id = str(segment["segment_id"])
     raw_audio_path = paths.tts_dir / f"{segment_id}.raw.wav"
@@ -388,6 +515,7 @@ async def produce_provider_tts_segment(
                     ],
                     max_chars=max_chars,
                     required_compression_ratio=round(required_compression_ratio, 4),
+                    request_executor=llm_request_executor,
                 )
 
             try:
@@ -442,6 +570,7 @@ async def produce_provider_tts_segment(
                     original_text=source_text,
                     candidate_text=rephrased_text,
                     segment_id=segment_id,
+                    request_executor=llm_request_executor,
                 )
 
             equivalence_result = await (

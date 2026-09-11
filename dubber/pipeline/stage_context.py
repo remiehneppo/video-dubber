@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from dubber.core.io import read_json
@@ -12,6 +13,7 @@ from dubber.orchestrator.artifact_manifest import ArtifactManifest
 from dubber.orchestrator.checkpoint_store import CheckpointStore
 from dubber.providers.factory import ProviderBundle
 from dubber.providers.ffmpeg import FFmpegAdapter
+from dubber.llm.request_executor import LLMRequestExecutor
 
 
 @dataclass
@@ -24,6 +26,8 @@ class StageContext:
     provider_mode: str = "mock"
     provider_bundle: ProviderBundle | None = None
     concurrency: ProviderConcurrency | None = None
+    llm_executor: LLMRequestExecutor | None = None
+    _init_lock: Lock = field(default_factory=Lock, init=False, repr=False)
 
     def artifact_json(self, filename: str) -> dict[str, Any]:
         return read_json(self.paths.artifact_path(filename))
@@ -39,5 +43,19 @@ class StageContext:
 
     def require_concurrency(self) -> ProviderConcurrency:
         if self.concurrency is None:
-            self.concurrency = ProviderConcurrency(self.config.runtime)
+            with self._init_lock:
+                if self.concurrency is None:
+                    self.concurrency = ProviderConcurrency(self.config.runtime)
         return self.concurrency
+
+    def require_llm_executor(self) -> LLMRequestExecutor:
+        if self.llm_executor is None:
+            with self._init_lock:
+                if self.llm_executor is None:
+                    self.llm_executor = LLMRequestExecutor(
+                        self.require_provider_bundle().llm,
+                        self.config.llm_optimization,
+                        artifacts_dir=self.paths.artifacts_dir,
+                        raw_dir=self.paths.raw_dir,
+                    )
+        return self.llm_executor

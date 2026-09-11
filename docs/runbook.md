@@ -141,12 +141,27 @@ Action:
 2. Run `python3 cli.py rerun-segment --job {job_id} --stage tts --segment seg_000001`.
 3. Validate the job and preview the output.
 
-## Web monitor
+## Web Studio
 
-Start the local monitor:
+Start locally:
 
 ```bash
-python3 cli.py web --workspace workspace --host 127.0.0.1 --port 8080
+python3 cli.py web --workspace workspace --config config.local.yaml --host 127.0.0.1 --port 8080
 ```
 
-Use `/api/jobs` for job history, `/api/jobs/{job_id}` for progress, `/api/jobs/{job_id}/qa` for QA, `/api/jobs/{job_id}/output` for output video, and `/ws/jobs/{job_id}` for progress websocket snapshots.
+For remote access and direct selection of videos already on the host:
+
+```bash
+python3 cli.py web --workspace workspace --host 0.0.0.0 --port 8091 \
+  --config config.local.yaml \
+  --trusted-dir /home/user/Videos
+```
+
+Repeat `--trusted-dir` for additional roots. The file browser returns only
+supported videos and directories contained by those roots; traversal and
+symlinks are rejected. Restrict externally bound ports with a firewall or VPN
+because the Studio currently assumes a trusted network.
+
+Use `/api/jobs` for history, `/api/sources` to browse trusted roots,
+`/api/jobs/from-source` to start a host video, and
+`/api/jobs/{job_id}/resume-plan` before queueing a resume.

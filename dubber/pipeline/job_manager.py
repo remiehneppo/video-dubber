@@ -33,6 +33,7 @@ from dubber.providers.factory import ProviderBundle, build_provider_bundle
 from dubber.providers.ffmpeg import FFmpegAdapter
 from dubber.tts.interactive_review import TTSReviewDecision, TTSReviewRequest
 from dubber.tts.track_mixer import assemble_commentary_track
+from dubber.tts.web_review import REVIEW_FILENAME, TTSReviewPending
 
 
 @dataclass(frozen=True)
@@ -167,6 +168,10 @@ class JobManager:
                 return self._summary(ctx, JobStatus.WAITING_REVIEW)
         if start_stage == StageName.TRANSLATION and store.state.status == JobStatus.WAITING_REVIEW:
             if not paths.artifact_path("review.locked.json").exists():
+                return self._summary(ctx, JobStatus.WAITING_REVIEW)
+        if start_stage == StageName.TTS and store.state.status == JobStatus.WAITING_REVIEW:
+            review_path = paths.artifact_path(REVIEW_FILENAME)
+            if review_path.exists() and read_json(review_path).get("status") == "pending":
                 return self._summary(ctx, JobStatus.WAITING_REVIEW)
         return self._execute(
             ctx,
@@ -318,6 +323,14 @@ class JobManager:
                         output_audio=tts_audio,
                     )
             output_video = run_mixing(ctx, copied_input, tts_audio, duration_ms)
+        except TTSReviewPending:
+            progress = ctx.store.state.stages[StageName.TTS]
+            ctx.store.mark_stage(
+                StageName.TTS, StageStatus.WAITING_REVIEW, done=progress.done, total=progress.total
+            )
+            ctx.store.mark_job(JobStatus.WAITING_REVIEW)
+            ctx.store.save()
+            return self._summary(ctx, JobStatus.WAITING_REVIEW)
         except Exception as exc:
             ctx.store.mark_job(JobStatus.FAILED, error=str(exc))
             ctx.store.save()

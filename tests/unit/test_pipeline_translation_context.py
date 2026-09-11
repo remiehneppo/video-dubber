@@ -17,11 +17,17 @@ from dubber.orchestrator.segment_checkpoint_store import SegmentCheckpointStore
 from dubber.pipeline.stage_context import StageContext
 from dubber.pipeline.stages import (
     _apply_review_locked,
+    _boundary_response_schema,
+    _glossary_instruction,
+    _glossary_response_schema,
+    _glossary_system_prompt,
     _cue_set_checksum,
     _fallback_glossary_terms_from_text,
     _review_cue_set_checksum,
     _normalize_glossary_term,
     _review_required_items,
+    _semantic_gate_batch_response_schema,
+    _source_normalization_suggestion_schema,
     _translation_input_checksum,
     _translation_instruction,
     _translation_response_schema,
@@ -64,14 +70,16 @@ class FakeLLMProvider:
                 ]
             }
         target_ids = [segment["segment_id"] for segment in payload["target_segments"]]
+        segments_schema = schema["properties"]["segments"]
+        assert segments_schema["minItems"] == len(target_ids)
+        assert segments_schema["maxItems"] == len(target_ids)
+        assert segments_schema["items"]["properties"]["segment_id"]["enum"] == target_ids
         context_ids = [segment["segment_id"] for segment in payload["context_before"] + payload["context_after"]]
         assert "Translate only target_segments" in system_prompt
         assert "Never output, quote, summarize, or merge text from context_before or context_after" in system_prompt
-        assert "Return exactly one segment object for each required_target_segment_id" in system_prompt
         assert "mid-sentence" in system_prompt
         assert "Translate the intended idea, not individual words or English syntax" in system_prompt
         assert "Preserve the complete meaning" in system_prompt
-        assert payload["required_target_segment_ids"] == target_ids
         record = {
             "system_prompt": system_prompt,
             "domain": payload["domain"],
@@ -162,6 +170,36 @@ def test_normalize_glossary_term_accepts_string_items() -> None:
     assert term["locked"] is True
 
 
+def test_other_structured_flows_encode_response_constraints_in_schema() -> None:
+    glossary_prompt = _glossary_system_prompt("AI")
+    glossary_instruction = _glossary_instruction()
+    glossary = _glossary_response_schema(source_segment_ids=["seg_1", "seg_2"])
+    glossary_item = glossary["properties"]["terms"]["items"]
+    assert "raw JSON" not in glossary_prompt
+    assert "JSON object" not in glossary_instruction
+    assert glossary_item["properties"]["source_segments"]["items"]["enum"] == ["seg_1", "seg_2"]
+    assert glossary_item["properties"]["confidence"]["minimum"] == 0
+    assert glossary_item["properties"]["confidence"]["maximum"] == 1
+
+    boundary = _boundary_response_schema(allowed_word_indices=[2, 5])
+    assert boundary["properties"]["word_indices"]["items"]["enum"] == [2, 5]
+    assert boundary["properties"]["word_indices"]["uniqueItems"] is True
+
+    gate = _semantic_gate_batch_response_schema(semantic_unit_ids=["semantic_1", "semantic_2"])
+    decisions = gate["properties"]["decisions"]
+    assert decisions["minItems"] == 2
+    assert decisions["maxItems"] == 2
+    assert decisions["items"]["properties"]["semantic_unit_id"]["enum"] == ["semantic_1", "semantic_2"]
+
+    suggestions = _source_normalization_suggestion_schema(
+        candidate_ids=["candidate_1"],
+        segment_ids=["seg_1"],
+    )
+    suggestion = suggestions["properties"]["suggestions"]["items"]
+    assert suggestion["properties"]["candidate_id"]["enum"] == ["candidate_1"]
+    assert suggestion["properties"]["segment_id"]["enum"] == ["seg_1"]
+
+
 def test_translation_prompt_and_schema_require_spoken_text_when_enabled() -> None:
     instruction = _translation_instruction(generate_spoken_text=True)
     prompt = _translation_system_prompt(
@@ -169,8 +207,13 @@ def test_translation_prompt_and_schema_require_spoken_text_when_enabled() -> Non
         profile=load_domain_profile("ai_programming"),
         generate_spoken_text=True,
     )
-    schema = _translation_response_schema(generate_spoken_text=True)
-    segment_schema = schema["properties"]["segments"]["items"]
+    target_ids = ["semantic_000001", "semantic_000002"]
+    schema = _translation_response_schema(
+        target_segment_ids=target_ids,
+        generate_spoken_text=True,
+    )
+    segments_schema = schema["properties"]["segments"]
+    segment_schema = segments_schema["items"]
 
     assert "display_text" in instruction
     assert "spoken_text" in instruction
@@ -181,11 +224,19 @@ def test_translation_prompt_and_schema_require_spoken_text_when_enabled() -> Non
     assert "only when protected_spans provides a non-empty spoken value" in prompt
     assert "do not invent pronunciation rules for other tokens" in prompt
     assert "protected_spans (binding display/spoken values) > locked glossary > domain profile" in prompt
+    assert "OUTPUT CONTRACT" not in prompt
+    assert "raw JSON" not in prompt
+    assert "Return exactly one segment object" not in prompt
+    assert "schema-defined JSON object" not in instruction
     assert "Never output, quote, summarize, or merge text from context_before or context_after" in prompt
-    assert "set vi_text equal to display_text" in instruction
+    assert "canonical display_text" in instruction
     assert "display_text" in segment_schema["required"]
     assert "spoken_text" in segment_schema["required"]
     assert "spoken_text" in segment_schema["properties"]
+    assert segments_schema["minItems"] == len(target_ids)
+    assert segments_schema["maxItems"] == len(target_ids)
+    assert segments_schema["uniqueItems"] is True
+    assert segment_schema["properties"]["segment_id"]["enum"] == target_ids
 
 
 def test_translation_prompt_and_schema_keep_legacy_mode_when_disabled() -> None:
@@ -194,10 +245,10 @@ def test_translation_prompt_and_schema_keep_legacy_mode_when_disabled() -> None:
     schema = _translation_response_schema(generate_spoken_text=False)
     segment_schema = schema["properties"]["segments"]["items"]
 
-    assert "do not return spoken_text" in instruction
+    assert "do not return spoken_text" not in instruction
     assert "pipeline derives spoken_text deterministically" in prompt
     assert "spoken_text" not in segment_schema["required"]
-
+    assert "spoken_text" not in segment_schema["properties"]
 
 
 def test_translation_uses_blocks_and_domain_context(tmp_path: Path) -> None:
@@ -898,10 +949,8 @@ def test_review_required_items_are_chronological_and_include_timing() -> None:
 
     items = _review_required_items(cues)
 
-    assert [item["cue_id"] for item in items] == ["cue_early", "cue_late"]
-    assert [item["start_ms"] for item in items] == [1000, 3000]
-    assert items[0]["review_overrides"]["start_ms"] == 1000
-    assert items[0]["review_overrides"]["end_ms"] == 1800
+    assert [item["cue_id"] for item in items] == ["cue_late"]
+    assert items[0]["start_ms"] == 3000
 
 
 class NoCallLLMProvider:
@@ -1229,6 +1278,52 @@ def test_review_lock_reopens_for_new_high_risk_trigger() -> None:
     assert [item["cue_id"] for item in _review_required_items(current)] == ["cue_stable"]
 
 
+def test_review_lock_ignores_unchanged_timing_when_source_cues_slightly_overlap() -> None:
+    cues = [
+        {
+            "cue_id": "cue_reviewed",
+            "start_ms": 90_344,
+            "end_ms": 94_964,
+            "duration_ms": 4_620,
+            "source_text": "Reviewed source.",
+            "display_text": "Bản dịch cũ.",
+            "spoken_text": "Bản dịch cũ.",
+            "semantic_unit_ids": ["semantic_1"],
+            "risk_flags": [],
+        },
+        {
+            "cue_id": "cue_next",
+            "start_ms": 94_960,
+            "end_ms": 105_500,
+            "duration_ms": 10_540,
+            "source_text": "Next source.",
+            "display_text": "Câu tiếp theo.",
+            "spoken_text": "Câu tiếp theo.",
+            "semantic_unit_ids": ["semantic_2"],
+            "risk_flags": [],
+        },
+    ]
+    locked = {
+        "cue_set_checksum": _review_cue_set_checksum(cues),
+        "cues": [{
+            "cue_id": "cue_reviewed",
+            "review_trigger_ids": [],
+            "review_overrides": {
+                "display_text": "Bản dịch đã duyệt.",
+                "spoken_text": "Bản dịch đã duyệt.",
+                "start_ms": 90_344,
+                "end_ms": 94_964,
+            },
+        }],
+    }
+
+    _apply_review_locked(cues, locked)
+
+    assert cues[0]["display_text"] == "Bản dịch đã duyệt."
+    assert cues[0]["start_ms"] == 90_344
+    assert cues[0]["end_ms"] == 94_964
+
+
 def test_review_lock_covers_previously_approved_high_risk_trigger() -> None:
     cue = {
         "cue_id": "cue_stable",
@@ -1455,7 +1550,7 @@ def test_translation_stale_review_lock_does_not_approve_new_high_risk_cue(tmp_pa
     assert required["cues"][0]["cue_id"] != "cue_from_old_transcript"
 
 
-def test_translation_requires_review_when_spoken_text_cannot_fit_timing_budget(tmp_path: Path) -> None:
+def test_translation_records_timing_density_as_advisory_without_blocking(tmp_path: Path) -> None:
     paths = WorkspacePaths.create(tmp_path, "job_tts_timing_review")
     segments = [{"segment_id": "seg_000001", "start_ms": 0, "end_ms": 1200}]
     _write_segments(paths, segments)
@@ -1483,8 +1578,10 @@ def test_translation_requires_review_when_spoken_text_cannot_fit_timing_budget(t
     )
 
     assert run_translation(ctx) is True
+    cues = json.loads(paths.artifact_path("dubbing_cues.v3.json").read_text(encoding="utf-8"))["cues"]
+    assert "tts_timing_density_high" in cues[0]["risk_flags"]
     required = json.loads(paths.artifact_path("review.required.json").read_text(encoding="utf-8"))
-    assert "tts_timing_density_high" in required["cues"][0]["risk_flags"]
+    assert "risk:tts_timing_density_high" not in required["cues"][0]["review_trigger_ids"]
 
 
 def test_translation_review_required_for_llm_source_normalization_suggestion(tmp_path: Path) -> None:

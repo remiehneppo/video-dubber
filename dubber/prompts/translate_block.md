@@ -32,7 +32,6 @@ Output schema:
   "segments": [
     {
       "segment_id": "...",
-      "vi_text": "...",
       "display_text": "...",
       "used_terms": ["..."],
       "length_ratio": 1.0,

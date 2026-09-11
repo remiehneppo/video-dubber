@@ -175,6 +175,81 @@ def test_tts_review_retries_only_failed_cue_and_persists_edit(
     assert manifest["segments"][1]["spoken_text"] == "fixed spoken"
 
 
+def test_tts_review_accepts_exact_semantic_failure_attempt_and_reuses_checkpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = _context(tmp_path, [_cue("cue_1", start_ms=0, spoken_text="expected speech")])
+    provider_calls: list[str] = []
+
+    async def fake_produce_provider_tts_segment(**kwargs):
+        text = str(kwargs["text"])
+        provider_calls.append(text)
+        attempt_path = ctx.paths.tts_dir / "cue_1.attempt_001.wav"
+        synthesize_tone_wav(attempt_path, 900)
+        quality_path = ctx.paths.raw_dir / "tts" / "cue_1.quality.json"
+        quality_path.parent.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(
+            quality_path,
+            {
+                "status": "failed",
+                "final_text": text,
+                "quality_attempts": [
+                    {
+                        "attempt": 1,
+                        "audio_path": ctx.paths.to_relative(attempt_path),
+                        "provider_metadata": {"voice": "test"},
+                        "duration_ms": 900,
+                        "ok": True,
+                        "rms": 1000.0,
+                        "peak": 2000,
+                        "clipped_sample_ratio": 0.0,
+                        "leading_silence_ms": 0,
+                        "trailing_silence_ms": 0,
+                        "max_internal_silence_ms": 0,
+                        "warnings": [],
+                        "asr_transcript": "ASR heard this incorrectly",
+                        "cer": 0.8,
+                        "token_recall": 0.2,
+                        "semantic_ok": False,
+                    }
+                ],
+            },
+        )
+        raise ValueError("cue_1: tts_semantic_quality_failed cer=0.8 token_recall=0.2 attempts=1")
+
+    monkeypatch.setattr(stages, "produce_provider_tts_segment", fake_produce_provider_tts_segment)
+    monkeypatch.setattr(
+        stages,
+        "assemble_commentary_track",
+        lambda **kwargs: synthesize_tone_wav(kwargs["output_audio"], 1000),
+    )
+    handler = CapturingReviewHandler([TTSReviewDecision(action="accept_semantic")])
+
+    stages.run_tts(ctx, 1000, tts_review_handler=handler.review)
+
+    assert provider_calls == ["expected speech"]
+    overrides = load_tts_interactive_overrides(ctx.paths)
+    assert overrides["cue_1"]["action"] == "accept_semantic"
+    assert overrides["cue_1"]["accepted_attempt"]["audio_path"] == "tts/cue_1.attempt_001.wav"
+    manifest = json.loads(ctx.paths.artifact_path("tts_manifest.v2.json").read_text(encoding="utf-8"))
+    row = manifest["segments"][0]
+    assert row["manual_decision"] == "accept_semantic"
+    assert row["semantic_metrics"]["transcript"] == "asr heard this incorrectly"
+    assert row["semantic_metrics"]["token_recall"] == 0.2
+    assert row["provider_metadata"]["manual_accept_semantic"] is True
+    assert ctx.paths.resolve_relative(row["audio_path"]).exists()
+
+    ctx.paths.artifact_path("tts_manifest.v2.json").unlink()
+    ctx.paths.artifact_path("tts_manifest.v1.json").unlink()
+
+    async def fail_if_provider_is_called(**kwargs):
+        raise AssertionError("accepted semantic row should resume from its exact checkpoint")
+
+    monkeypatch.setattr(stages, "produce_provider_tts_segment", fail_if_provider_is_called)
+    stages.run_tts(ctx, 1000)
+
+
 def test_saved_tts_override_is_applied_on_later_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ctx = _context(tmp_path, [_cue("cue_1", start_ms=0, spoken_text="bad text")])
     save_tts_interactive_override(
@@ -435,6 +510,74 @@ def test_terminal_tts_review_requires_tty(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="manual TTS review requires an interactive terminal"):
         TerminalTTSReviewHandler(stdin=NonTTY(), stdout=NonTTY()).review(request)
+
+
+def test_terminal_tts_review_rejects_overflow_for_semantic_failure(tmp_path: Path) -> None:
+    ctx = _context(tmp_path, [_cue("cue_1", start_ms=0, spoken_text="bad text")])
+    request = TTSReviewRequest(
+        paths=ctx.paths,
+        cue=dict(ctx.artifact_json("dubbing_cues.v2.json")["cues"][0], segment_id="cue_1"),
+        all_cues=ctx.artifact_json("dubbing_cues.v2.json")["cues"],
+        failed_row={"final_error": "cue_1: tts_semantic_quality_failed"},
+    )
+    stdin = FakeTTYInput("o\nq\n")
+    stdout = CapturingTTYOutput()
+
+    decision = TerminalTTSReviewHandler(stdin=stdin, stdout=stdout).review(request)
+
+    assert decision.action == "quit"
+    assert "[o]accept overflow" not in stdout.text
+    assert "accept overflow is only available for duration overflow" in stdout.text
+
+
+def test_terminal_tts_review_accepts_existing_semantic_failure_attempt(tmp_path: Path) -> None:
+    ctx = _context(tmp_path, [_cue("cue_1", start_ms=0, spoken_text="expected speech")])
+    attempt_path = ctx.paths.tts_dir / "cue_1.attempt_001.wav"
+    synthesize_tone_wav(attempt_path, 900)
+    request = TTSReviewRequest(
+        paths=ctx.paths,
+        cue=dict(ctx.artifact_json("dubbing_cues.v2.json")["cues"][0], segment_id="cue_1"),
+        all_cues=ctx.artifact_json("dubbing_cues.v2.json")["cues"],
+        failed_row={
+            "final_error": "cue_1: tts_semantic_quality_failed",
+            "quality_attempts": [
+                {
+                    "audio_path": ctx.paths.to_relative(attempt_path),
+                    "duration_ms": 900,
+                    "ok": True,
+                    "asr_transcript": "wrong words",
+                    "cer": 0.8,
+                    "token_recall": 0.2,
+                    "semantic_ok": False,
+                }
+            ],
+        },
+    )
+    stdin = FakeTTYInput("a\n")
+    stdout = CapturingTTYOutput()
+
+    decision = TerminalTTSReviewHandler(stdin=stdin, stdout=stdout).review(request)
+
+    assert decision.action == "accept_semantic"
+    assert "[a]accept ASR mismatch" in stdout.text
+
+
+def test_terminal_tts_review_rejects_semantic_accept_without_audio_attempt(tmp_path: Path) -> None:
+    ctx = _context(tmp_path, [_cue("cue_1", start_ms=0, spoken_text="expected speech")])
+    request = TTSReviewRequest(
+        paths=ctx.paths,
+        cue=dict(ctx.artifact_json("dubbing_cues.v2.json")["cues"][0], segment_id="cue_1"),
+        all_cues=ctx.artifact_json("dubbing_cues.v2.json")["cues"],
+        failed_row={"final_error": "cue_1: tts_semantic_quality_failed"},
+    )
+    stdin = FakeTTYInput("a\nq\n")
+    stdout = CapturingTTYOutput()
+
+    decision = TerminalTTSReviewHandler(stdin=stdin, stdout=stdout).review(request)
+
+    assert decision.action == "quit"
+    assert "[a]accept ASR mismatch" not in stdout.text
+    assert "accept semantic is only available" in stdout.text
 
 
 def test_duration_exceeds_max_speedup_requires_manual_review() -> None:

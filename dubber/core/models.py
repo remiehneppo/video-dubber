@@ -153,6 +153,26 @@ class LLMServiceConfig:
 
 
 @dataclass(frozen=True)
+class LLMOptimizationConfig:
+    enabled: bool = False
+    max_prompt_chars: int = 40_000
+    max_request_bytes: int = 98_304
+    semantic_gate_batch_size: int = 8
+    usage_telemetry: bool = True
+    schema_mode: str = "embedded"
+
+    def __post_init__(self) -> None:
+        if self.max_prompt_chars < 1:
+            raise ValueError("llm_optimization.max_prompt_chars must be >= 1")
+        if self.max_request_bytes < 1:
+            raise ValueError("llm_optimization.max_request_bytes must be >= 1")
+        if self.semantic_gate_batch_size < 1:
+            raise ValueError("llm_optimization.semantic_gate_batch_size must be >= 1")
+        if self.schema_mode not in {"lean_fallback", "embedded"}:
+            raise ValueError("llm_optimization.schema_mode must be lean_fallback or embedded")
+
+
+@dataclass(frozen=True)
 class TTSServiceConfig:
     provider: str = "openai_compatible"
     base_url: str = ""
@@ -203,6 +223,7 @@ class DubberConfig:
     asr_chunking: ASRChunkingConfig = field(default_factory=ASRChunkingConfig)
     transcript_segmentation: TranscriptSegmentationConfig = field(default_factory=TranscriptSegmentationConfig)
     llm_service: LLMServiceConfig = field(default_factory=LLMServiceConfig)
+    llm_optimization: LLMOptimizationConfig = field(default_factory=LLMOptimizationConfig)
     tts_service: TTSServiceConfig = field(default_factory=TTSServiceConfig)
 
 

@@ -312,19 +312,39 @@ checkpoint and response artifact after every provider block. Resume loads these
 files, discards completed units whose referenced artifact is missing, and only
 calls providers for the remaining units.
 
-## Web Monitor
+## Web Studio
 
 ```bash
-dubber web --workspace workspace --host 127.0.0.1 --port 8080
-# or: python3 cli.py web --workspace workspace --host 127.0.0.1 --port 8080
+dubber web --workspace workspace --config config.local.yaml --host 127.0.0.1 --port 8080
+
+# Remote access with videos already stored on the host:
+dubber web --workspace workspace --host 0.0.0.0 --port 8091 \
+  --config config.local.yaml \
+  --trusted-dir /home/user/Videos
+
+# Repeat --trusted-dir to expose more than one video root.
 ```
 
-API endpoints:
+The Studio only lists supported video files inside configured trusted roots.
+Absolute paths, `..` traversal, hidden entries, and symlinks are rejected.
+`VIDEO_DUBBER_TRUSTED_DIRS` may also provide an `os.pathsep`-separated list
+of roots. Binding to `0.0.0.0` exposes job controls, so restrict the port with
+a firewall or VPN when the host is not on a trusted network.
 
+API endpoints additionally include:
+
+- `GET /api/meta`
+- `GET /api/sources?root_id=0&path=<relative-directory>`
+- `POST /api/jobs/from-source`
+- `POST /api/jobs`
 - `GET /api/batches`
 - `GET /api/batches/{batch_id}`
 - `GET /api/jobs`
 - `GET /api/jobs/{job_id}`
+- `GET /api/jobs/{job_id}/resume-plan`
+- `POST /api/jobs/{job_id}/resume`
+- `GET /api/jobs/{job_id}/review`
+- `PUT /api/jobs/{job_id}/review`
 - `GET /api/jobs/{job_id}/qa`
 - `GET /api/jobs/{job_id}/output`
 - `WS /ws/jobs/{job_id}`

@@ -145,8 +145,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     web_parser = subparsers.add_parser("web")
     web_parser.add_argument("--workspace", default="workspace")
+    web_parser.add_argument("--config")
     web_parser.add_argument("--host", default="127.0.0.1")
     web_parser.add_argument("--port", type=int, default=8080)
+    web_parser.add_argument(
+        "--trusted-dir",
+        action="append",
+        dest="trusted_dirs",
+        help="host directory the Web UI may browse for videos; repeat for multiple directories",
+    )
     web_parser.set_defaults(handler=cmd_web)
 
     return parser
@@ -303,11 +310,20 @@ def cmd_batch_validate(args: argparse.Namespace) -> int:
 def cmd_web(args: argparse.Namespace) -> int:
     try:
         import uvicorn
+        from web.app import create_app
     except ModuleNotFoundError:
         print("web failed: uvicorn is not installed")
         return 1
-    os.environ["VIDEO_DUBBER_WORKSPACE"] = str(Path(args.workspace))
-    uvicorn.run("web.app:app", host=args.host, port=args.port)
+    try:
+        app = create_app(
+            Path(args.workspace),
+            trusted_dirs=args.trusted_dirs,
+            config_path=Path(args.config) if args.config else None,
+        )
+    except ValueError as exc:
+        print(f"web failed: {exc}")
+        return 1
+    uvicorn.run(app, host=args.host, port=args.port)
     return 0
 
 def cmd_status(args: argparse.Namespace) -> int:

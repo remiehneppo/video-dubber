@@ -242,6 +242,16 @@ llm_service:
   # adapter; adapter LLM hiện đang gửi temperature=0 để giữ output ổn định.
   temperature: 0.3
 
+llm_optimization:
+  # Opt-in only. Missing sections in older resolved configs retain the
+  # compatibility path (embedded schema, unbatched semantic gates).
+  enabled: false
+  max_prompt_chars: 40000
+  max_request_bytes: 98304
+  semantic_gate_batch_size: 8
+  usage_telemetry: true
+  schema_mode: embedded
+
 tts_service:
   provider: openai_compatible
   # Endpoint gốc; adapter gọi POST {base_url}/audio/speech.

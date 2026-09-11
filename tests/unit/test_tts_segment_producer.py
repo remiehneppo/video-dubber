@@ -117,7 +117,8 @@ class FakeLLM:
         assert "Preserve the original meaning" in system_prompt
         assert "formulas, symbols, numbers, units" in system_prompt
         assert "remove redundancy, not information" in system_prompt
-        assert "Never return an empty text value" in system_prompt
+        assert "Never return an empty text value" not in system_prompt
+        assert schema["properties"]["text"]["minLength"] == 1
         self.calls.append(
             {
                 "system_prompt": system_prompt,
@@ -503,6 +504,7 @@ def test_tts_rephrase_targets_cue_plus_borrowable_silence_window(tmp_path: Path)
     prompt = json.loads(str(llm.calls[0]["user_prompt"]))
     assert prompt["target_duration_ms"] == 1300
     assert prompt["max_chars"] < len("Nội dung kỹ thuật ban đầu dài hơn cửa sổ cho phép.")
+    assert llm.calls[0]["schema"]["properties"]["text"]["maxLength"] == prompt["max_chars"]
     assert 0 < prompt["required_compression_ratio"] < 1
 
 

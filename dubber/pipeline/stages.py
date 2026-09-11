@@ -29,6 +29,16 @@ from dubber.domain.profiles import (
     protected_translation_errors,
 )
 from dubber.orchestrator.segment_checkpoint_store import SegmentCheckpointStore
+from dubber.llm.payloads import (
+    chunks,
+    compact_glossary_segment,
+    compact_translation_context,
+    compact_translation_target,
+    minified_json,
+    relevant_glossary_terms,
+)
+from dubber.llm.request_executor import LLMRequestBudgetError
+from dubber.llm.schema import schema_errors
 from dubber.orchestrator.stage_artifacts import StageArtifacts
 from dubber.pipeline.stage_context import StageContext
 from dubber.providers.llm_openai_compatible import LLMStructuredOutputError
@@ -39,8 +49,13 @@ from dubber.tts.interactive_review import (
     is_manual_tts_review_error,
     load_tts_interactive_overrides,
     save_tts_interactive_override,
+    semantic_acceptance_attempt,
 )
-from dubber.tts.segment_producer import produce_mock_tts_segment, produce_provider_tts_segment
+from dubber.tts.segment_producer import (
+    accept_semantic_tts_attempt,
+    produce_mock_tts_segment,
+    produce_provider_tts_segment,
+)
 from dubber.tts.track_mixer import assemble_commentary_track
 from dubber.transcript.segmentation import build_transcript_segments
 from dubber.transcript.cues import build_dubbing_cues
@@ -55,6 +70,14 @@ from dubber.transcript.timeline import build_speech_timeline
 from dubber.translation.block_builder import TranslationContextBlock, build_translation_context_blocks
 from dubber.translation.compressor import compress_segment_translation
 from dubber.translation.glossary import normalize_glossary_terms
+from dubber.translation.response_contract import (
+    TRANSLATION_PAYLOAD_VERSION,
+    TRANSLATION_PROMPT_VERSION,
+    TRANSLATION_RESPONSE_CONTRACT_VERSION,
+    TranslationResponseContractError,
+    canonicalize_translation_response,
+    translation_response_schema as _translation_response_schema,
+)
 from dubber.translation.validator import validate_semantic_unit, validate_translations
 
 logger = logging.getLogger(__name__)
@@ -68,7 +91,6 @@ _HIGH_RISK_CUE_FLAGS = frozenset({
     "segment_over_hard_max",
     "timestamps_missing",
     "source_normalized_repetitive_asr_loop",
-    "tts_timing_density_high",
     "word_timestamps_missing",
     "semantic_boundary_review_required",
     "semantic_validation_failed",
@@ -94,7 +116,6 @@ def _glossary_system_prompt(domain: str, profile: DomainProfile | None = None) -
     return (
         f"You extract a compact locked glossary for a {domain} educational video transcript block.\n"
         f"{profile_text}"
-        "Return raw JSON only.\n"
         "Select only terms that materially affect translation consistency: domain terms, proper nouns, abbreviations, formulas, symbols, and repeated key phrases.\n"
         "Do not include generic filler words or ordinary phrases unless they have a domain-specific meaning.\n"
         "For Vietnamese, use concise natural terminology suitable for spoken educational commentary.\n"
@@ -106,9 +127,8 @@ def _glossary_system_prompt(domain: str, profile: DomainProfile | None = None) -
 
 def _glossary_instruction() -> str:
     return (
-        "Return exactly one JSON object with a terms array. "
-        "Each term should include term_id, original, vietnamese, category, confidence, source_segments, and notes. "
-        "Keep vietnamese concise; leave notes empty unless a translation choice needs clarification."
+        "Extract only high-value glossary terms. Keep vietnamese concise; leave notes empty unless a "
+        "translation choice needs clarification."
     )
 
 
@@ -137,7 +157,7 @@ def _translation_system_prompt(
         profile_text = ""
     spoken_text_guidance = (
         "TEXT FIELDS:\n"
-        "- Set vi_text equal to display_text. display_text is natural subtitle text and may preserve suitable notation.\n"
+        "- display_text is the canonical natural subtitle text and may preserve suitable notation.\n"
         "- spoken_text is the TTS-ready version of display_text: keep the same words and meaning, changing only tokens with an explicit non-empty protected_spans spoken value.\n"
         "- Preserve English technical terms, code, identifiers, library names, model names, API names, and command names exactly as written in display_text.\n"
         "- Do not split English words or code identifiers into individual letters. Do not transliterate English technical terms into Vietnamese phonetic spellings.\n"
@@ -146,8 +166,8 @@ def _translation_system_prompt(
         if generate_spoken_text
         else (
             "TEXT FIELDS:\n"
-            "- Set vi_text equal to display_text and produce subtitle/display translation only.\n"
-            "- Do not return spoken_text; the pipeline derives spoken_text deterministically from display_text and protected notation.\n"
+            "- Produce canonical display_text subtitle translation only.\n"
+            "- The pipeline derives spoken_text deterministically from display_text and protected notation.\n"
         )
     )
     retry_text = f"\n{retry_instruction.strip()}\n" if retry_instruction.strip() else ""
@@ -155,9 +175,7 @@ def _translation_system_prompt(
         f"ROLE: Translate target_segments from a {domain} educational video transcript into natural Vietnamese dubbing text.\n"
         f"{profile_text}"
         "PRIORITY: protected_spans (binding display/spoken values) > locked glossary > domain profile > general style guidance.\n"
-        "OUTPUT CONTRACT:\n"
-        "- Return exactly one raw JSON object matching the supplied schema; no Markdown or commentary.\n"
-        "- Return exactly one segment object for each required_target_segment_id, in the same order, with the segment_id copied exactly. Return no other IDs.\n"
+
         "SCOPE AND CONTEXT:\n"
         "- Translate only target_segments. Never output, quote, summarize, or merge text from context_before or context_after.\n"
         "- Use context only to resolve meaning, references, sentence continuations, terminology, and tone.\n"
@@ -173,7 +191,7 @@ def _translation_system_prompt(
         "FINAL CHECK:\n"
         "- Keep display_text concise enough for the segment duration when possible, but never drop technical meaning merely to shorten it.\n"
         "- List only glossary original terms actually used in used_terms. Report uncertainty, missing context, or timing risk in translation_warnings; otherwise use an empty array.\n"
-        "- Before responding, verify ID coverage, field completeness, protected spans, and JSON validity."
+        "- Before responding, verify meaning, terminology, and protected spans."
         f"{retry_text}"
     )
 
@@ -181,13 +199,10 @@ def _translation_system_prompt(
 def _translation_instruction(*, generate_spoken_text: bool = True) -> str:
     if generate_spoken_text:
         return (
-            "Translate every required_target_segment_id exactly once and return only the schema-defined JSON object. "
-            "For each segment, set vi_text equal to display_text and provide spoken_text as its TTS-ready form under the protected_spans rules."
+            "Translate every target segment. For each segment, provide canonical display_text and "
+            "spoken_text as its TTS-ready form under the protected_spans rules."
         )
-    return (
-        "Translate every required_target_segment_id exactly once and return only the schema-defined JSON object. "
-        "For each segment, set vi_text equal to display_text; do not return spoken_text."
-    )
+    return "Translate every target segment. For each segment, provide canonical display_text."
 
 
 def _translation_blocks(ctx: StageContext, segments: list[dict[str, object]]) -> list[TranslationContextBlock]:
@@ -201,25 +216,30 @@ def _translation_blocks(ctx: StageContext, segments: list[dict[str, object]]) ->
     )
 
 
-def _glossary_response_schema() -> dict[str, object]:
+def _glossary_response_schema(*, source_segment_ids: list[str] | None = None) -> dict[str, object]:
+    source_segment_schema: dict[str, object] = {"type": "string"}
+    if source_segment_ids is not None:
+        source_segment_schema["enum"] = list(source_segment_ids)
     return {
         "type": "object",
         "additionalProperties": False,
         "properties": {
             "terms": {
                 "type": "array",
+                "uniqueItems": True,
                 "items": {
                     "type": "object",
                     "additionalProperties": False,
                     "properties": {
                         "term_id": {"type": "string"},
-                        "original": {"type": "string"},
+                        "original": {"type": "string", "minLength": 1},
                         "vietnamese": {"type": "string"},
                         "category": {"type": "string"},
-                        "confidence": {"type": "number"},
+                        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
                         "source_segments": {
                             "type": "array",
-                            "items": {"type": "string"},
+                            "uniqueItems": True,
+                            "items": source_segment_schema,
                         },
                         "notes": {"type": "string"},
                     },
@@ -334,57 +354,20 @@ def _fallback_glossary_terms_from_text(
     return terms
 
 
-def _translation_response_schema(*, generate_spoken_text: bool = True) -> dict[str, object]:
-    properties: dict[str, object] = {
-        "segment_id": {"type": "string"},
-        "vi_text": {"type": "string"},
-        "display_text": {"type": "string"},
-        "used_terms": {
-            "type": "array",
-            "items": {"type": "string"},
-        },
-        "length_ratio": {"type": "number"},
-        "translation_warnings": {
-            "type": "array",
-            "items": {"type": "string"},
-        },
-    }
-    required = [
-        "segment_id",
-        "vi_text",
-        "display_text",
-        "used_terms",
-        "length_ratio",
-        "translation_warnings",
-    ]
-    if generate_spoken_text:
-        properties["spoken_text"] = {"type": "string"}
-        required.insert(3, "spoken_text")
+def _boundary_response_schema(*, allowed_word_indices: list[int] | None = None) -> dict[str, object]:
+    word_index_schema: dict[str, object] = {"type": "integer"}
+    if allowed_word_indices is not None:
+        word_index_schema["enum"] = list(allowed_word_indices)
     return {
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "segments": {
+            "word_indices": {
                 "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": properties,
-                    "required": required,
-                },
-            }
-        },
-        "required": ["segments"],
-    }
-
-
-def _boundary_response_schema() -> dict[str, object]:
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "word_indices": {"type": "array", "items": {"type": "integer"}},
-            "confidence": {"type": "number"},
+                "uniqueItems": True,
+                "items": word_index_schema,
+            },
+            "confidence": {"type": "number", "minimum": 0, "maximum": 1},
         },
         "required": ["word_indices", "confidence"],
     }
@@ -398,33 +381,51 @@ def _semantic_gate_response_schema() -> dict[str, object]:
             "equivalent": {"type": "boolean"},
             "missing_facts": {"type": "array", "items": {"type": "string"}},
             "changed_facts": {"type": "array", "items": {"type": "string"}},
-            "confidence": {"type": "number"},
+            "confidence": {"type": "number", "minimum": 0, "maximum": 1},
         },
         "required": ["equivalent", "missing_facts", "changed_facts", "confidence"],
     }
 
 
-def _run_translation_semantic_gate(
-    ctx: StageContext,
-    source: dict[str, object],
-    translated: dict[str, object],
+def _semantic_gate_batch_response_schema(
+    *, semantic_unit_ids: list[str] | None = None
 ) -> dict[str, object]:
-    result = asyncio.run(ctx.require_concurrency().run_llm(lambda: _request_structured_json(
-        ctx.require_provider_bundle().llm,
-        (
-            "Judge whether the Vietnamese translation preserves all meaning in the English semantic unit. "
-            "Be strict about numbers, negation, code, technical terms, conditions, and clause relationships. Return raw JSON only."
-        ),
-        json.dumps({
-            "semantic_unit_id": source["segment_id"],
-            "source_text": source.get("source_text", ""),
-            "translated_text": translated.get("display_text", ""),
-            "minimum_confidence": 0.90,
-        }, ensure_ascii=False),
-        _semantic_gate_response_schema(),
-        response_name="translation_semantic_gate_output",
-        response_description="Semantic equivalence decision for one translated semantic unit.",
-    )))
+    decision = deepcopy(_semantic_gate_response_schema())
+    properties = dict(decision["properties"])
+    semantic_unit_id_schema: dict[str, object] = {"type": "string"}
+    if semantic_unit_ids is not None:
+        semantic_unit_id_schema["enum"] = list(semantic_unit_ids)
+    properties = {"semantic_unit_id": semantic_unit_id_schema, **properties}
+    decision["properties"] = properties
+    decision["required"] = ["semantic_unit_id", *list(decision["required"])]
+    decisions_schema: dict[str, object] = {
+        "type": "array",
+        "uniqueItems": True,
+        "items": decision,
+    }
+    if semantic_unit_ids is not None:
+        decisions_schema["minItems"] = len(semantic_unit_ids)
+        decisions_schema["maxItems"] = len(semantic_unit_ids)
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {"decisions": decisions_schema},
+        "required": ["decisions"],
+    }
+
+
+def _semantic_gate_payload(item: dict[str, object]) -> dict[str, object]:
+    source = item["source"]
+    translated = item["translated"]
+    assert isinstance(source, dict) and isinstance(translated, dict)
+    return {
+        "semantic_unit_id": str(source["segment_id"]),
+        "source_text": str(source.get("source_text", "")),
+        "translated_text": str(translated.get("display_text", "")),
+    }
+
+
+def _normalize_semantic_gate_decision(result: dict[str, object]) -> dict[str, object]:
     missing = [str(item) for item in result.get("missing_facts", [])]
     changed = [str(item) for item in result.get("changed_facts", [])]
     confidence = float(result.get("confidence", 0.0))
@@ -439,6 +440,74 @@ def _run_translation_semantic_gate(
     }
 
 
+def _run_translation_semantic_gate_batch(
+    ctx: StageContext,
+    items: list[dict[str, object]],
+) -> tuple[dict[str, dict[str, object]], list[str]]:
+    requested_ids = [str(item["source"]["segment_id"]) for item in items]  # type: ignore[index]
+    result = asyncio.run(ctx.require_concurrency().run_llm(lambda: _request_structured_json(
+        ctx.require_llm_executor(),
+        (
+            "Judge whether each Vietnamese translation preserves all meaning in its English semantic unit. "
+            "Be strict about numbers, negation, code, technical terms, conditions, and clause relationships."
+        ),
+        minified_json({
+            "minimum_confidence": 0.90,
+            "units": [_semantic_gate_payload(item) for item in items],
+        }),
+        _semantic_gate_batch_response_schema(semantic_unit_ids=requested_ids),
+        response_name="translation_semantic_gate_batch_output",
+        response_description="Semantic equivalence decisions keyed by semantic unit ID.",
+        flow="semantic_gate",
+        unit_ids=requested_ids,
+    )))
+    raw = result.get("decisions", [])
+    counts: dict[str, int] = {}
+    decisions: dict[str, dict[str, object]] = {}
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            unit_id = str(item.get("semantic_unit_id", ""))
+            counts[unit_id] = counts.get(unit_id, 0) + 1
+            if unit_id in requested_ids:
+                decisions[unit_id] = _normalize_semantic_gate_decision(item)
+    fallback_ids = [
+        unit_id
+        for unit_id in requested_ids
+        if counts.get(unit_id, 0) != 1
+    ]
+    for unit_id in fallback_ids:
+        decisions.pop(unit_id, None)
+    return decisions, fallback_ids
+
+
+def _run_translation_semantic_gate(
+    ctx: StageContext,
+    source: dict[str, object],
+    translated: dict[str, object],
+) -> dict[str, object]:
+    result = asyncio.run(ctx.require_concurrency().run_llm(lambda: _request_structured_json(
+        ctx.require_llm_executor(),
+        (
+            "Judge whether the Vietnamese translation preserves all meaning in the English semantic unit. "
+            "Be strict about numbers, negation, code, technical terms, conditions, and clause relationships."
+        ),
+        minified_json({
+            "semantic_unit_id": source["segment_id"],
+            "source_text": source.get("source_text", ""),
+            "translated_text": translated.get("display_text", ""),
+            "minimum_confidence": 0.90,
+        }),
+        _semantic_gate_response_schema(),
+        response_name="translation_semantic_gate_output",
+        response_description="Semantic equivalence decision for one translated semantic unit.",
+        flow="semantic_gate",
+        unit_ids=[str(source["segment_id"])],
+    )))
+    return _normalize_semantic_gate_decision(result)
+
+
 def _retry_semantic_unit_translation(
     ctx: StageContext,
     *,
@@ -450,7 +519,7 @@ def _retry_semantic_unit_translation(
 ) -> dict[str, object]:
     unit_id = str(source["segment_id"])
     result = asyncio.run(ctx.require_concurrency().run_llm(lambda: _request_structured_json(
-        ctx.require_provider_bundle().llm,
+        ctx.require_llm_executor(),
         _translation_system_prompt(
             domain,
             profile,
@@ -460,24 +529,26 @@ def _retry_semantic_unit_translation(
             ),
             generate_spoken_text=ctx.config.translation.generate_spoken_text,
         ),
-        json.dumps({
+        minified_json({
             "instruction": _translation_instruction(
                 generate_spoken_text=ctx.config.translation.generate_spoken_text
             ),
-            "required_target_segment_ids": [unit_id],
             "domain": domain,
             "domain_profile": profile.artifact_id,
-            "target_segments": [source],
+            "target_segments": [compact_translation_target(source)],
             "context_before": [],
             "context_after": [],
             "protected_spans": {unit_id: protected_spans_prompt(protected_spans)},
             "glossary": glossary_terms,
-        }, ensure_ascii=False),
+        }),
         _translation_response_schema(
-            generate_spoken_text=ctx.config.translation.generate_spoken_text
+            target_segment_ids=[unit_id],
+            generate_spoken_text=ctx.config.translation.generate_spoken_text,
         ),
         response_name="translation_semantic_retry_output",
         response_description="Corrected translation for one semantic unit.",
+        flow="semantic_retry",
+        unit_ids=[unit_id],
     )))
     items = [item for item in result.get("segments", []) if str(item.get("segment_id", "")) == unit_id]
     if len(items) != 1:
@@ -525,12 +596,13 @@ def _boundary_selector(ctx: StageContext) -> Callable[[list[dict[str, object]], 
         }
         try:
             result = asyncio.run(_request_structured_json(
-                ctx.require_provider_bundle().llm,
-                "Select a grammatically complete clause boundary for sentence-first dubbing. Return raw JSON only.",
-                json.dumps(payload, ensure_ascii=False),
-                _boundary_response_schema(),
+                ctx.require_llm_executor(),
+                "Select a grammatically complete clause boundary for sentence-first dubbing.",
+                minified_json(payload),
+                _boundary_response_schema(allowed_word_indices=allowed),
                 response_name="semantic_boundary_output",
                 response_description="Validated word indices for a semantic clause boundary.",
+                flow="boundary",
             ))
         except (LLMStructuredOutputError, ValueError, TypeError, KeyError):
             return []
@@ -543,22 +615,31 @@ def _boundary_selector(ctx: StageContext) -> Callable[[list[dict[str, object]], 
 
     return select
 
-def _source_normalization_suggestion_schema() -> dict[str, object]:
+def _source_normalization_suggestion_schema(
+    *, candidate_ids: list[str] | None = None, segment_ids: list[str] | None = None
+) -> dict[str, object]:
+    candidate_id_schema: dict[str, object] = {"type": "string"}
+    segment_id_schema: dict[str, object] = {"type": "string"}
+    if candidate_ids is not None:
+        candidate_id_schema["enum"] = list(candidate_ids)
+    if segment_ids is not None:
+        segment_id_schema["enum"] = list(segment_ids)
     return {
         "type": "object",
         "additionalProperties": False,
         "properties": {
             "suggestions": {
                 "type": "array",
+                "uniqueItems": True,
                 "items": {
                     "type": "object",
                     "additionalProperties": False,
                     "properties": {
-                        "segment_id": {"type": "string"},
-                        "candidate_id": {"type": "string"},
-                        "original": {"type": "string"},
-                        "suggested_normalized": {"type": "string"},
-                        "confidence": {"type": "number"},
+                        "segment_id": segment_id_schema,
+                        "candidate_id": candidate_id_schema,
+                        "original": {"type": "string", "minLength": 1},
+                        "suggested_normalized": {"type": "string", "minLength": 1},
+                        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
                         "reason": {"type": "string"},
                     },
                     "required": [
@@ -584,7 +665,19 @@ def _request_structured_json(
     *,
     response_name: str,
     response_description: str,
+    flow: str = "translation",
+    unit_ids: list[str] | None = None,
 ) -> Awaitable[dict[str, object]]:
+    if hasattr(provider, "execute"):
+        return provider.execute(
+            flow,
+            system_prompt,
+            user_prompt,
+            schema,
+            response_name=response_name,
+            response_description=response_description,
+            unit_ids=unit_ids,
+        )
     if hasattr(provider, "complete_structured_json"):
         return provider.complete_structured_json(
             system_prompt,
@@ -630,35 +723,48 @@ def _source_normalization_suggestions(ctx: StageContext, segments: list[dict[str
     if not candidates:
         return []
     concurrency = ctx.require_concurrency()
-    result = asyncio.run(
-        concurrency.run_llm(
-            lambda: _request_structured_json(
-                ctx.require_provider_bundle().llm,
-                (
-                    "You review ASR source-normalization candidates for technical educational transcripts.\n"
-                    "You only suggest possible source normalization fixes. Do not translate. Do not rewrite unrelated text.\n"
-                    "The deterministic domain profile and user review remain authoritative; your output will be reviewed before TTS."
-                ),
-                json.dumps(
-                    {
-                        "instruction": (
-                            "Return JSON suggestions for candidates that may be ASR mistakes. "
-                            "Use suggested_normalized only for the exact technical source form, or return an empty suggestions array."
+    def request_candidates(items: list[dict[str, object]]) -> list[object]:
+        try:
+            result = asyncio.run(
+                concurrency.run_llm(
+                    lambda: _request_structured_json(
+                        ctx.require_llm_executor(),
+                        (
+                            "You review ASR source-normalization candidates for technical educational transcripts.\n"
+                            "You only suggest possible source normalization fixes. Do not translate. Do not rewrite unrelated text.\n"
+                            "The deterministic domain profile and user review remain authoritative; your output will be reviewed before TTS."
                         ),
-                        "domain": _effective_domain(ctx),
-                        "domain_profile": profile.artifact_id,
-                        "domain_profile_summary": profile.prompt_summary,
-                        "candidates": candidates,
-                    },
-                    ensure_ascii=False,
-                ),
-                _source_normalization_suggestion_schema(),
-                response_name="source_normalization_suggestions",
-                response_description="Source normalization suggestions that require deterministic validation and human review.",
+                        minified_json({
+                            "instruction": (
+                                "Suggest corrections only for candidates that may be ASR mistakes. "
+                                "Use suggested_normalized only for the exact technical source form."
+                            ),
+                            "domain": _effective_domain(ctx),
+                            "domain_profile": profile.artifact_id,
+                            "domain_profile_summary": profile.prompt_summary,
+                            "candidates": items,
+                        }),
+                        _source_normalization_suggestion_schema(
+                            candidate_ids=[str(item["candidate_id"]) for item in items],
+                            segment_ids=[str(item["segment_id"]) for item in items],
+                        ),
+                        response_name="source_normalization_suggestions",
+                        response_description="Source normalization suggestions that require deterministic validation and human review.",
+                        flow="source_normalization",
+                        unit_ids=[str(item["candidate_id"]) for item in items],
+                    )
+                )
             )
-        )
-    )
-    raw_suggestions = result.get("suggestions", [])
+        except LLMRequestBudgetError:
+            if len(items) == 1:
+                logger.warning("source normalization candidate exceeds LLM budget candidate_id=%s", items[0]["candidate_id"])
+                return []
+            midpoint = len(items) // 2
+            return [*request_candidates(items[:midpoint]), *request_candidates(items[midpoint:])]
+        suggestions = result.get("suggestions", [])
+        return suggestions if isinstance(suggestions, list) else []
+
+    raw_suggestions = request_candidates(candidates)
     if not isinstance(raw_suggestions, list):
         return []
     candidate_ids = {str(candidate["candidate_id"]) for candidate in candidates}
@@ -1059,13 +1165,23 @@ def run_glossary(ctx: StageContext, *, glossary_review: bool) -> bool:
             raw_path = ctx.paths.raw_dir / "glossary" / f"{block_id}.json"
             block_segments = block.all_segments
             block_segment_ids = [str(segment["segment_id"]) for segment in block_segments]
-            try:
-                result = asyncio.run(
+            def request_segments(items: list[dict[str, object]]) -> list[object]:
+                item_ids = [str(segment["segment_id"]) for segment in items]
+                prompt_segments = [
+                    _segment_with_protected_spans(
+                        dict(segment), transcript_span_map.get(str(segment["segment_id"]), [])
+                    )
+                    for segment in items
+                ]
+                if ctx.config.llm_optimization.enabled:
+                    prompt_segments = [compact_glossary_segment(segment) for segment in prompt_segments]
+                try:
+                    result = asyncio.run(
                     concurrency.run_llm(
                         lambda: _request_structured_json(
-                            ctx.require_provider_bundle().llm,
+                            ctx.require_llm_executor(),
                             _glossary_system_prompt(domain, profile),
-                            json.dumps(
+                            minified_json(
                                 {
                                     "instruction": _glossary_instruction(),
                                     "domain": domain,
@@ -1073,32 +1189,35 @@ def run_glossary(ctx: StageContext, *, glossary_review: bool) -> bool:
                                     "domain_profile_summary": profile.prompt_summary,
                                     "protected_spans": {
                                         segment_id: protected_spans_prompt(transcript_span_map.get(segment_id, []))
-                                        for segment_id in block_segment_ids
+                                        for segment_id in item_ids
                                     },
-                                    "segments": [
-                                        _segment_with_protected_spans(
-                                            dict(segment),
-                                            transcript_span_map.get(str(segment["segment_id"]), []),
-                                        )
-                                        for segment in block_segments
-                                    ],
+                                    "segments": prompt_segments,
                                 },
-                                ensure_ascii=False,
                             ),
-                            _glossary_response_schema(),
+                            _glossary_response_schema(source_segment_ids=item_ids),
                             response_name="glossary_output",
                             response_description="Glossary terms extracted from the transcript.",
+                            flow="glossary",
+                            unit_ids=item_ids,
                         )
                     )
-                )
-                raw_terms = result.get("terms", [])
-            except LLMStructuredOutputError as exc:
-                raw_terms = _fallback_glossary_terms_from_text(
-                    exc.content,
-                    block_index=block_index,
-                    block_segment_ids=block_segment_ids or source_segments,
-                    glossary_review=glossary_review,
-                )
+                    )
+                    raw = result.get("terms", [])
+                    return raw if isinstance(raw, list) else []
+                except LLMRequestBudgetError:
+                    if len(items) == 1:
+                        raise
+                    midpoint = len(items) // 2
+                    return [*request_segments(items[:midpoint]), *request_segments(items[midpoint:])]
+                except LLMStructuredOutputError as exc:
+                    return _fallback_glossary_terms_from_text(
+                        exc.content,
+                        block_index=block_index,
+                        block_segment_ids=item_ids or source_segments,
+                        glossary_review=glossary_review,
+                    )
+
+            raw_terms = request_segments([dict(segment) for segment in block_segments])
             if not isinstance(raw_terms, list):
                 raw_terms = []
             block_terms: list[dict[str, object]] = []
@@ -1137,12 +1256,33 @@ def run_glossary(ctx: StageContext, *, glossary_review: bool) -> bool:
             ctx.store.save()
 
         logger.info("stage glossary provider concurrency=%s pending=%s", concurrency.llm_limit, len(pending_blocks))
-        run_bounded(
-            pending_blocks,
-            extract_terms,
-            max_workers=concurrency.llm_limit,
-            on_completion=save_completion,
-        )
+        try:
+            run_bounded(
+                pending_blocks,
+                extract_terms,
+                max_workers=concurrency.llm_limit,
+                on_completion=save_completion,
+            )
+        except LLMRequestBudgetError:
+            glossary_path = ctx.paths.artifact_path("glossary.draft.json")
+            write_json_atomic(
+                glossary_path,
+                {
+                    "schema_version": "1.0",
+                    "domain": domain,
+                    "domain_profile": profile.artifact_id,
+                    "status": "draft",
+                    "review_reason": "llm_request_budget_exceeded",
+                    "terms": protected_glossary_terms,
+                },
+            )
+            publisher.publish_file(
+                stage=StageName.GLOSSARY,
+                name="glossary_draft",
+                path=glossary_path,
+                status=StageStatus.WAITING_REVIEW,
+            )
+            return True
         for block_id in block_ids:
             terms = _merge_glossary_terms(terms, block_terms_by_id.get(block_id, []))
         terms = _merge_glossary_terms(protected_glossary_terms, terms)
@@ -1241,6 +1381,88 @@ def _load_persisted_source_plan(
     if stored_semantic_checksum and stored_semantic_checksum != _semantic_unit_checksum(semantic_units):
         return None
     return deepcopy(semantic_units)
+
+
+def _stable_checksum(value: object) -> str:
+    return hashlib.sha256(
+        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _semantic_validation_identity(
+    source: dict[str, object],
+    translated: dict[str, object],
+    glossary_terms: list[dict[str, object]],
+    ctx: StageContext,
+) -> dict[str, str]:
+    unit_id = str(source["segment_id"])
+    relevant_terms = relevant_glossary_terms(
+        glossary_terms,
+        targets=[source],
+        protected_spans_by_id={
+            unit_id: [
+                dict(item)
+                for item in source.get("protected_spans", [])
+                if isinstance(item, dict)
+            ]
+        },
+    )
+    identity = {
+        "source_checksum": _stable_checksum({
+            "semantic_unit_id": unit_id,
+            "source_text": source.get("source_text", ""),
+            "duration_ms": source.get("duration_ms", 0),
+            "risk_flags": source.get("risk_flags", []),
+            "boundary_type": source.get("boundary_type", ""),
+            "protected_spans": source.get("protected_spans", []),
+        }),
+        "translation_checksum": _stable_checksum({
+            "display_text": translated.get("display_text", ""),
+            "spoken_text": translated.get("spoken_text", ""),
+            "used_terms": translated.get("used_terms", []),
+        }),
+        "glossary_checksum": _stable_checksum(relevant_terms),
+        "model": ctx.config.llm_service.model,
+        "prompt_version": SEMANTIC_POLICY_VERSION,
+        "validator_version": "translation-validator-v2",
+    }
+    return {**identity, "checksum": _stable_checksum(identity)}
+
+
+def _load_semantic_validation_entries(path: Path) -> dict[str, dict[str, object]]:
+    if not path.exists():
+        return {}
+    try:
+        payload = read_json(path)
+    except (OSError, ValueError, TypeError):
+        return {}
+    entries = payload.get("entries", {})
+    if not isinstance(entries, dict):
+        return {}
+    return {
+        str(unit_id): dict(entry)
+        for unit_id, entry in entries.items()
+        if isinstance(entry, dict)
+    }
+
+
+def _save_semantic_validation_entries(
+    path: Path,
+    entries: dict[str, dict[str, object]],
+) -> None:
+    write_json_atomic(
+        path,
+        {
+            "schema_version": "1.0",
+            "semantic_policy_version": SEMANTIC_POLICY_VERSION,
+            "entries": {unit_id: entries[unit_id] for unit_id in sorted(entries)},
+        },
+    )
+
+
+def _semantic_raw_path(ctx: StageContext, unit_id: str) -> Path:
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", unit_id)
+    return ctx.paths.raw_dir / "semantic_validation" / f"{safe_id}.json"
 
 
 def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) -> bool:
@@ -1368,14 +1590,34 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
         ctx,
         domain_profile=profile.artifact_id,
     )
+    legacy_translation_input_checksum = _translation_input_checksum(
+        semantic_segments,
+        glossary["terms"],
+        ctx,
+        domain_profile=profile.artifact_id,
+        include_contract_versions=False,
+    )
+    checkpoint_path = ctx.paths.artifact_path("translation_blocks.v1.json")
+    previous_checkpoint = SegmentCheckpointStore.load(checkpoint_path) if checkpoint_path.exists() else None
     checkpoint = SegmentCheckpointStore.load_or_create(
-        ctx.paths.artifact_path("translation_blocks.v1.json"),
+        checkpoint_path,
         stage=StageName.TRANSLATION.value,
         segment_ids=block_ids,
         planner_version=PLANNER_VERSION,
         input_checksum=translation_input_checksum,
         semantic_unit_checksum=_semantic_unit_checksum(source_sentences),
     )
+    if (
+        previous_checkpoint is not None
+        and previous_checkpoint.stage == StageName.TRANSLATION.value
+        and previous_checkpoint.planner_version == PLANNER_VERSION
+        and previous_checkpoint.semantic_unit_checksum == _semantic_unit_checksum(source_sentences)
+        and previous_checkpoint.input_checksum == legacy_translation_input_checksum
+    ):
+        for block_id in block_ids:
+            previous = previous_checkpoint.segments.get(block_id)
+            if previous is not None and previous.status == StageStatus.COMPLETED:
+                checkpoint.segments[block_id] = previous
     checkpoint.invalidate_missing_artifacts(ctx.paths.root)
     checkpoint.save()
     ctx.store.mark_stage(
@@ -1393,9 +1635,27 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
         block_id = block_ids[block_index - 1]
         raw_path = ctx.paths.raw_dir / "translation" / f"{block_id}.json"
         if checkpoint.segments[block_id].status == StageStatus.COMPLETED and raw_path.exists():
-            block_results[block_id] = read_json(raw_path)
+            target_ids = [str(segment["segment_id"]) for segment in block.target_segments]
+            try:
+                stored_block = canonicalize_translation_response(
+                    read_json(raw_path), target_segment_ids=target_ids
+                )
+                stored_errors = schema_errors(
+                    {"segments": stored_block.get("segments", [])},
+                    _translation_response_schema(
+                        target_segment_ids=target_ids,
+                        generate_spoken_text=ctx.config.translation.generate_spoken_text,
+                    ),
+                )
+                if stored_errors:
+                    raise TranslationResponseContractError("; ".join(stored_errors[:5]))
+                block_results[block_id] = stored_block
+            except TranslationResponseContractError:
+                checkpoint.mark(block_id, StageStatus.PENDING)
+                pending_blocks.append((block_index, block))
         else:
             pending_blocks.append((block_index, block))
+    checkpoint.save()
 
     if ctx.provider_mode == "openai_compatible":
         concurrency = ctx.require_concurrency()
@@ -1413,63 +1673,128 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
                     collected[segment_id] = _translation_item_from_review_override(segment_id, override)
             protected_retry_used: set[str] = set()
             protected_retry_messages: dict[str, list[str]] = {}
+            contract_retry_instruction = ""
             max_attempts = max(2, ctx.config.runtime.retry_max_attempts)
+
+            def request_missing(
+                segment_ids: list[str],
+                retry_instruction: str,
+                *,
+                include_context: bool = True,
+            ) -> dict[str, object]:
+                compact_targets = [compact_translation_target(targets_by_id[segment_id]) for segment_id in segment_ids]
+                compact_before = [compact_translation_context(value) for value in block.context_before] if include_context else []
+                compact_after = [compact_translation_context(value) for value in block.context_after] if include_context else []
+                relevant_terms = relevant_glossary_terms(
+                    glossary["terms"], targets=compact_targets, context=[*compact_before, *compact_after],
+                    protected_spans_by_id={segment_id: protected_spans_prompt(semantic_protected_spans.get(segment_id, [])) for segment_id in segment_ids},
+                )
+                if not ctx.config.llm_optimization.enabled:
+                    compact_targets = [targets_by_id[segment_id] for segment_id in segment_ids]
+                    compact_before = list(block.context_before) if include_context else []
+                    compact_after = list(block.context_after) if include_context else []
+                    relevant_terms = list(glossary["terms"])
+                try:
+                    return asyncio.run(
+                        concurrency.run_llm(
+                            lambda: _request_structured_json(
+                                ctx.require_llm_executor(),
+                                _translation_system_prompt(
+                                    domain,
+                                    profile,
+                                    retry_instruction=retry_instruction,
+                                    generate_spoken_text=ctx.config.translation.generate_spoken_text,
+                                ),
+                                minified_json({
+                                    "instruction": _translation_instruction(
+                                        generate_spoken_text=ctx.config.translation.generate_spoken_text
+                                    ),
+                                    "domain": domain,
+                                    "domain_profile": profile.artifact_id,
+                                    "domain_profile_summary": profile.prompt_summary,
+                                    "target_segments": compact_targets,
+                                    "context_before": compact_before,
+                                    "context_after": compact_after,
+                                    "protected_spans": {
+                                        segment_id: protected_spans_prompt(
+                                            semantic_protected_spans.get(segment_id, [])
+                                        )
+                                        for segment_id in segment_ids
+                                    },
+                                    "glossary": relevant_terms,
+                                }),
+                                _translation_response_schema(
+                                    target_segment_ids=segment_ids,
+                                    generate_spoken_text=ctx.config.translation.generate_spoken_text,
+                                ),
+                                response_name="translation_output",
+                                response_description="Vietnamese translation segments.",
+                                flow="translation",
+                                unit_ids=segment_ids,
+                            )
+                        )
+                    )
+                except LLMRequestBudgetError:
+                    if include_context and (block.context_before or block.context_after):
+                        return request_missing(
+                            segment_ids,
+                            retry_instruction,
+                            include_context=False,
+                        )
+                    if len(segment_ids) == 1:
+                        raise
+                    midpoint = len(segment_ids) // 2
+                    left = request_missing(
+                        segment_ids[:midpoint],
+                        retry_instruction,
+                        include_context=False,
+                    )
+                    right = request_missing(
+                        segment_ids[midpoint:],
+                        retry_instruction,
+                        include_context=False,
+                    )
+                    return {
+                        "segments": [
+                            *list(left.get("segments", [])),
+                            *list(right.get("segments", [])),
+                        ]
+                    }
+
             for attempt in range(1, max_attempts + 1):
                 missing = [segment_id for segment_id in target_ids if segment_id not in collected]
                 if not missing:
                     break
                 retry_instruction = ""
                 if attempt > 1:
-                    retry_instruction = "\nRetry constraint: return only the still-missing segment IDs: " + ", ".join(missing)
                     protected_details = [
                         f"{segment_id}: " + "; ".join(protected_retry_messages.get(segment_id, []))
                         for segment_id in missing
                         if protected_retry_messages.get(segment_id)
                     ]
                     if protected_details:
-                        retry_instruction += (
-                            "\nProtected notation correction required: "
+                        retry_instruction = (
+                            "Protected notation correction required: "
                             + " | ".join(protected_details)
                             + ". Keep every listed protected notation in the requested display/spoken form; do not translate symbols into ordinary words."
                         )
-                result = asyncio.run(
-                    concurrency.run_llm(
-                        lambda: _request_structured_json(
-                            ctx.require_provider_bundle().llm,
-                            _translation_system_prompt(
-                                domain,
-                                profile,
-                                retry_instruction=retry_instruction,
-                                generate_spoken_text=ctx.config.translation.generate_spoken_text,
-                            ),
-                            json.dumps(
-                                {
-                                    "instruction": _translation_instruction(
-                                        generate_spoken_text=ctx.config.translation.generate_spoken_text
-                                    ),
-                                    "required_target_segment_ids": missing,
-                                    "domain": domain,
-                                    "domain_profile": profile.artifact_id,
-                                    "domain_profile_summary": profile.prompt_summary,
-                                    "target_segments": [targets_by_id[segment_id] for segment_id in missing],
-                                    "context_before": block.context_before,
-                                    "context_after": block.context_after,
-                                    "protected_spans": {
-                                        segment_id: protected_spans_prompt(semantic_protected_spans.get(segment_id, []))
-                                        for segment_id in missing
-                                    },
-                                    "glossary": glossary["terms"],
-                                },
-                                ensure_ascii=False,
-                            ),
-                            _translation_response_schema(
-                                generate_spoken_text=ctx.config.translation.generate_spoken_text
-                            ),
-                            response_name="translation_output",
-                            response_description="Vietnamese translation segments.",
-                        )
+                    if contract_retry_instruction:
+                        retry_instruction = f"{retry_instruction} {contract_retry_instruction}".strip()
+                try:
+                    result = canonicalize_translation_response(
+                        request_missing(missing, retry_instruction),
+                        target_segment_ids=missing,
+                        allow_extra_segments=True,
+                        require_all_segments=False,
                     )
-                )
+                except TranslationResponseContractError as exc:
+                    contract_retry_instruction = (
+                        f"Response contract correction required: {exc}. Return each requested segment exactly once; "
+                        "use display_text as the canonical text and omit legacy vi_text."
+                    )
+                    if attempt < max_attempts:
+                        continue
+                    raise
                 for item in result.get("segments", []):
                     segment_id = str(item.get("segment_id", ""))
                     if segment_id not in missing:
@@ -1576,6 +1901,29 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
                 total=checkpoint.total_count,
             )
             return True
+        except LLMRequestBudgetError as exc:
+            unit_id = exc.unit_ids[0] if exc.unit_ids else str(semantic_segments[0]["segment_id"])
+            source = enriched_unit_by_id.get(unit_id, semantic_segments[0])
+            review_item = _translation_error_review_item(
+                source,
+                {},
+                errors=[str(exc)],
+                protected_spans=semantic_protected_spans.get(unit_id, []),
+            )
+            review_item["reason"] = "llm_request_budget_review_required"
+            review_item["risk_flags"] = list(dict.fromkeys([
+                *list(review_item.get("risk_flags", [])),
+                "llm_request_budget_exceeded",
+            ]))
+            _publish_translation_error_review_required(
+                publisher,
+                profile=profile,
+                cues=cues,
+                review_item=review_item,
+                done=checkpoint.done_count,
+                total=checkpoint.total_count,
+            )
+            return True
     else:
         for block_index, block in pending_blocks:
             block_id = block_ids[block_index - 1]
@@ -1641,6 +1989,8 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
     semantic_source_by_id = {str(item["segment_id"]): item for item in semantic_segments}
     report_payload_by_id: dict[str, dict[str, object]] = {}
     gate_candidates: list[tuple[int, dict[str, object], dict[str, object]]] = []
+    semantic_checkpoint_path = ctx.paths.artifact_path("semantic_validation.checkpoints.v1.json")
+    semantic_checkpoint_entries = _load_semantic_validation_entries(semantic_checkpoint_path)
     for index, translated_unit in enumerate(translated_units):
         unit_id = str(translated_unit["segment_id"])
         report = validate_semantic_unit(
@@ -1659,17 +2009,66 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
         else:
             report_payload_by_id[unit_id] = report.to_dict()
 
-    def gate_translation_unit(
+    if not semantic_checkpoint_entries:
+        prior_translated_path = ctx.paths.artifact_path("translated.v3.json")
+        if prior_translated_path.exists():
+            try:
+                prior_payload = read_json(prior_translated_path)
+            except (OSError, ValueError, TypeError):
+                prior_payload = {}
+            if str(prior_payload.get("input_checksum", "")) == translation_input_checksum:
+                prior_units = {
+                    str(item.get("segment_id", "")): item
+                    for item in prior_payload.get("semantic_units", [])
+                    if isinstance(item, dict)
+                }
+                for index, source, translated_unit in gate_candidates:
+                    unit_id = str(source["segment_id"])
+                    prior = prior_units.get(unit_id)
+                    if not isinstance(prior, dict) or not isinstance(prior.get("semantic_validation"), dict):
+                        continue
+                    identity = _semantic_validation_identity(source, translated_unit, glossary["terms"], ctx)
+                    semantic_checkpoint_entries[unit_id] = {
+                        **identity,
+                        "final_translation": prior,
+                        "report": prior["semantic_validation"],
+                        "hydrated_from": "translated.v3.json",
+                    }
+                if semantic_checkpoint_entries:
+                    _save_semantic_validation_entries(semantic_checkpoint_path, semantic_checkpoint_entries)
+
+    pending_gate_candidates: list[tuple[int, dict[str, object], dict[str, object]]] = []
+    for index, source, translated_unit in gate_candidates:
+        unit_id = str(translated_unit["segment_id"])
+        identity = _semantic_validation_identity(source, translated_unit, glossary["terms"], ctx)
+        prior = semantic_checkpoint_entries.get(unit_id, {})
+        if (
+            prior.get("checksum") == identity["checksum"]
+            and isinstance(prior.get("final_translation"), dict)
+            and isinstance(prior.get("report"), dict)
+        ):
+            translated_units[index] = dict(prior["final_translation"])
+            report_payload_by_id[unit_id] = dict(prior["report"])
+        else:
+            pending_gate_candidates.append((index, source, translated_unit))
+
+    def finish_gate_translation(
         item: tuple[int, dict[str, object], dict[str, object]],
+        initial_gate: dict[str, object] | None,
+        *,
+        initial_mode: str,
     ) -> tuple[int, dict[str, object], dict[str, object]]:
         index, source, translated_unit = item
         unit_id = str(translated_unit["segment_id"])
         gate_attempts: list[dict[str, object]] = []
         for attempt in range(2):
             try:
-                gate = _run_translation_semantic_gate(ctx, source, translated_unit)
+                gate = initial_gate if attempt == 0 and initial_gate is not None else _run_translation_semantic_gate(
+                    ctx, source, translated_unit
+                )
             except (LLMStructuredOutputError, ValueError, TypeError, KeyError) as exc:
                 gate = {"accepted": False, "error": str(exc), "judge": "llm"}
+            gate = {**gate, "request_mode": initial_mode if attempt == 0 else "individual_retry"}
             gate_attempts.append(gate)
             if gate.get("accepted"):
                 break
@@ -1705,21 +2104,80 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
                 *list(report_payload.get("errors", [])),
                 "translation_semantic_gate_failed",
             ]
+        identity = _semantic_validation_identity(source, item[2], glossary["terms"], ctx)
+        entry = {
+            **identity,
+            "final_translation": translated_unit,
+            "report": report_payload,
+        }
+        semantic_checkpoint_entries[unit_id] = entry
+        write_json_atomic(_semantic_raw_path(ctx, unit_id), {"schema_version": "1.0", **entry})
+        _save_semantic_validation_entries(semantic_checkpoint_path, semantic_checkpoint_entries)
         return index, translated_unit, report_payload
 
-    if gate_candidates:
-        logger.info(
-            "translation semantic-gate concurrency=%s units=%s",
-            ctx.require_concurrency().llm_limit,
-            len(gate_candidates),
-        )
-        for index, translated_unit, report_payload in run_bounded(
-            gate_candidates,
-            gate_translation_unit,
-            max_workers=ctx.require_concurrency().llm_limit,
-        ):
+    if pending_gate_candidates and not ctx.config.llm_optimization.enabled:
+        logger.info("translation semantic-gate mode=individual units=%s", len(pending_gate_candidates))
+        for item in pending_gate_candidates:
+            index, translated_unit, report_payload = finish_gate_translation(
+                item, None, initial_mode="individual"
+            )
             translated_units[index] = translated_unit
             report_payload_by_id[str(translated_unit["segment_id"])] = report_payload
+    elif pending_gate_candidates:
+        logger.info(
+            "translation semantic-gate batch_size=%s units=%s",
+            ctx.config.llm_optimization.semantic_gate_batch_size,
+            len(pending_gate_candidates),
+        )
+        for batch in chunks(
+            pending_gate_candidates,
+            ctx.config.llm_optimization.semantic_gate_batch_size,
+        ):
+            batch_items = [
+                {"source": source, "translated": translated}
+                for _, source, translated in batch
+            ]
+            try:
+                batch_decisions, fallback_ids = _run_translation_semantic_gate_batch(ctx, batch_items)
+            except (LLMStructuredOutputError, ValueError, TypeError, KeyError):
+                batch_decisions = {}
+                fallback_ids = [str(source["segment_id"]) for _, source, _ in batch]
+            for item in batch:
+                unit_id = str(item[1]["segment_id"])
+                initial_gate = batch_decisions.get(unit_id)
+                index, translated_unit, report_payload = finish_gate_translation(
+                    item,
+                    initial_gate,
+                    initial_mode="individual_fallback" if unit_id in fallback_ids else "batch",
+                )
+                translated_units[index] = translated_unit
+                report_payload_by_id[str(translated_unit["segment_id"])] = report_payload
+
+    gate_candidate_ids = {str(source["segment_id"]) for _, source, _ in gate_candidates}
+    current_unit_ids: list[str] = []
+    for translated_unit in translated_units:
+        unit_id = str(translated_unit["segment_id"])
+        current_unit_ids.append(unit_id)
+        if unit_id in gate_candidate_ids and unit_id in semantic_checkpoint_entries:
+            continue
+        source = semantic_source_by_id[unit_id]
+        identity = _semantic_validation_identity(source, translated_unit, glossary["terms"], ctx)
+        semantic_checkpoint_entries[unit_id] = {
+            **identity,
+            "final_translation": translated_unit,
+            "report": report_payload_by_id[unit_id],
+        }
+    semantic_checkpoint_entries = {
+        unit_id: semantic_checkpoint_entries[unit_id]
+        for unit_id in current_unit_ids
+        if unit_id in semantic_checkpoint_entries
+    }
+    _save_semantic_validation_entries(semantic_checkpoint_path, semantic_checkpoint_entries)
+    for unit_id in current_unit_ids:
+        write_json_atomic(
+            _semantic_raw_path(ctx, unit_id),
+            {"schema_version": "1.0", **semantic_checkpoint_entries[unit_id]},
+        )
 
     semantic_validation_reports: list[dict[str, object]] = []
     for translated_unit in translated_units:
@@ -2335,8 +2793,10 @@ def _apply_review_locked(
                 cue_id=str(cue["cue_id"]),
                 field="end_ms",
             )
-            _validate_review_timing_override(cues, index, start_ms, end_ms)
-            timing_updates[str(cue["cue_id"])] = (start_ms, end_ms)
+            current_timing = (int(cue["start_ms"]), int(cue["end_ms"]))
+            if (start_ms, end_ms) != current_timing:
+                _validate_review_timing_override(cues, index, start_ms, end_ms)
+                timing_updates[str(cue["cue_id"])] = (start_ms, end_ms)
         approved_trigger_ids = item.get("review_trigger_ids", [])
         cue["_approved_review_trigger_ids"] = (
             [str(trigger_id) for trigger_id in approved_trigger_ids if str(trigger_id).strip()]
@@ -2450,6 +2910,7 @@ def _translation_input_checksum(
     ctx: StageContext,
     *,
     domain_profile: str,
+    include_contract_versions: bool = True,
 ) -> str:
     payload = {
         "semantic_unit_checksum": _semantic_unit_checksum(semantic_units),
@@ -2464,6 +2925,13 @@ def _translation_input_checksum(
         },
         "semantic_policy_version": SEMANTIC_POLICY_VERSION,
     }
+    if include_contract_versions:
+        payload.update({
+            "translation_prompt_version": TRANSLATION_PROMPT_VERSION,
+            "translation_payload_version": TRANSLATION_PAYLOAD_VERSION,
+            "translation_response_contract_version": TRANSLATION_RESPONSE_CONTRACT_VERSION,
+            "llm_optimization": vars(ctx.config.llm_optimization),
+        })
     return hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -2764,6 +3232,9 @@ def run_tts(
         ),
     )
     checkpoint.invalidate_missing_artifacts(ctx.paths.root)
+    for segment_id, entry in list(checkpoint.segments.items()):
+        if entry.status == StageStatus.FAILED:
+            checkpoint.mark(segment_id, StageStatus.PENDING)
     checkpoint.save()
     ctx.store.mark_stage(
         StageName.TTS,
@@ -2811,6 +3282,29 @@ def run_tts(
         def produce(item: tuple[int, dict[str, object]]) -> dict[str, object]:
             index, segment = item
             tts_text = _tts_text_for_segment(segment)
+            next_segment_start_ms = (
+                int(segments[index + 1]["start_ms"]) + tts_config.start_delay_ms
+                if index + 1 < len(segments) else duration_ms
+            )
+            max_overflow_ms = min(
+                tts_config.max_overflow_ms,
+                int(segment.get("timeline_usable_overflow_ms", 0)),
+            )
+            if segment.get("tts_manual_action") == "accept_semantic":
+                accepted_attempt = segment.get("tts_accepted_attempt")
+                if not isinstance(accepted_attempt, dict):
+                    raise ValueError(f"{segment['segment_id']}: tts_semantic_acceptance_metadata_missing")
+                return accept_semantic_tts_attempt(
+                    paths=ctx.paths,
+                    segment=segment,
+                    text=tts_text,
+                    accepted_attempt=accepted_attempt,
+                    max_speedup_ratio=tts_config.max_speedup_ratio,
+                    next_segment_start_ms=next_segment_start_ms,
+                    max_overflow_ms=max_overflow_ms,
+                    overflow_reserve_ms=0,
+                    start_delay_ms=tts_config.start_delay_ms,
+                )
             return asyncio.run(
                 produce_provider_tts_segment(
                     paths=ctx.paths,
@@ -2827,10 +3321,7 @@ def run_tts(
                     max_internal_silence_ms=tts_config.max_internal_silence_ms,
                     clipping_peak_threshold=tts_config.clipping_peak_threshold,
                     max_clipped_sample_ratio=tts_config.max_clipped_sample_ratio,
-                    max_overflow_ms=min(
-                        tts_config.max_overflow_ms,
-                        int(segment.get("timeline_usable_overflow_ms", 0)),
-                    ),
+                    max_overflow_ms=max_overflow_ms,
                     overflow_reserve_ms=0,
                     start_delay_ms=tts_config.start_delay_ms,
                     retained_edge_silence_ms=tts_config.retained_edge_silence_ms,
@@ -2840,11 +3331,9 @@ def run_tts(
                     semantic_retry_attempts=tts_config.semantic_retry_attempts,
                     allow_timing_overflow=segment.get("tts_manual_action") == "accept_overflow",
                     allow_destructive_omit=segment.get("tts_manual_action") == "destructive_omit",
-                    next_segment_start_ms=(
-                        int(segments[index + 1]["start_ms"]) + tts_config.start_delay_ms
-                        if index + 1 < len(segments) else duration_ms
-                    ),
+                    next_segment_start_ms=next_segment_start_ms,
                     concurrency=concurrency,
+                    llm_request_executor=ctx.require_llm_executor(),
                 )
             )
 
@@ -2860,7 +3349,8 @@ def run_tts(
             write_json_atomic(manifest_path, payload)
             write_json_atomic(ctx.paths.artifact_path("tts_manifest.v1.json"), {"schema_version": "1.0", "segments": ordered_rows})
 
-        manual_failures: list[tuple[dict[str, object], dict[str, object], BaseException]] = []
+        manual_failures: dict[str, tuple[dict[str, object], dict[str, object], BaseException]] = {}
+        completion_failures: list[BaseException] = []
 
         def save_completion(
             completion: TaskCompletion[tuple[int, dict[str, object]], dict[str, object]]
@@ -2869,6 +3359,7 @@ def run_tts(
             _, segment = completion.item
             cue_id = str(segment["segment_id"])
             if completion.error is not None:
+                completion_failures.append(completion.error)
                 checkpoint.mark(cue_id, StageStatus.FAILED, error=str(completion.error))
                 quality_path = ctx.paths.raw_dir / "tts" / f"{cue_id}.quality.json"
                 failed_row: dict[str, object] = read_json(quality_path) if quality_path.exists() else {}
@@ -2885,7 +3376,7 @@ def run_tts(
                 })
                 rows_by_id[cue_id] = failed_row
                 if is_manual_tts_review_error(completion.error):
-                    manual_failures.append((segment, failed_row, completion.error))
+                    manual_failures[cue_id] = (segment, failed_row, completion.error)
             else:
                 assert completion.result is not None
                 row = completion.result
@@ -2920,79 +3411,102 @@ def run_tts(
             pending = [
                 (index, segment)
                 for index, segment in enumerate(segments)
-                if checkpoint.segments[str(segment["segment_id"])].status != StageStatus.COMPLETED
+                if checkpoint.segments[str(segment["segment_id"])].status == StageStatus.PENDING
             ]
-            if not pending:
+            if pending:
+                logger.info(
+                    "stage tts provider concurrency tts=%s asr=%s llm=%s cue_workers=%s reused=%s pending=%s",
+                    concurrency.tts_limit,
+                    concurrency.asr_limit,
+                    concurrency.llm_limit,
+                    worker_count,
+                    len(rows_by_id),
+                    len(pending),
+                )
+                completion_failures.clear()
+                try:
+                    run_bounded(pending, produce, max_workers=worker_count, on_completion=save_completion)
+                except BaseException:
+                    non_manual = [error for error in completion_failures if not is_manual_tts_review_error(error)]
+                    if non_manual:
+                        raise non_manual[0]
+                    if any(
+                        checkpoint.segments[str(segment["segment_id"])].status == StageStatus.PENDING
+                        for segment in segments
+                    ):
+                        continue
+
+            if not manual_failures:
                 break
-            failed_pending = sum(
-                1
-                for _, segment in pending
-                if checkpoint.segments[str(segment["segment_id"])].status == StageStatus.FAILED
+            if tts_review_handler is None:
+                raise next(iter(manual_failures.values()))[2]
+
+            ordered_manual_failures = [
+                manual_failures[str(segment["segment_id"])]
+                for segment in segments
+                if str(segment["segment_id"]) in manual_failures
+            ]
+            review_requests = [
+                TTSReviewRequest(paths=ctx.paths, cue=segment, all_cues=segments, failed_row=failed_row)
+                for segment, failed_row, _ in ordered_manual_failures
+            ]
+            review_many = getattr(tts_review_handler, "review_many", None)
+            if callable(review_many):
+                review_many(review_requests)
+
+            failed_segment, failed_row, failed_error = ordered_manual_failures[0]
+            cue_id = str(failed_segment["segment_id"])
+            review_request = TTSReviewRequest(
+                paths=ctx.paths,
+                cue=failed_segment,
+                all_cues=segments,
+                failed_row=failed_row,
             )
-            logger.info(
-                "stage tts provider concurrency tts=%s asr=%s llm=%s cue_workers=%s reused=%s pending=%s failed_pending=%s",
-                concurrency.tts_limit,
-                concurrency.asr_limit,
-                concurrency.llm_limit,
-                worker_count,
-                len(rows_by_id),
-                len(pending),
-                failed_pending,
-            )
-            manual_failures.clear()
-            try:
-                run_bounded(pending, produce, max_workers=worker_count, on_completion=save_completion)
-            except BaseException:
-                if tts_review_handler is None or not manual_failures:
-                    raise
-                failed_segment, failed_row, failed_error = manual_failures[0]
-                cue_id = str(failed_segment["segment_id"])
-                decision = tts_review_handler(
-                    TTSReviewRequest(
-                        paths=ctx.paths,
-                        cue=failed_segment,
-                        all_cues=segments,
-                        failed_row=failed_row,
-                    )
-                )
-                if decision.action in {"fail", "quit"}:
-                    raise RuntimeError(f"{cue_id}: manual TTS review {decision.action}") from failed_error
-                if decision.action == "retry":
-                    rows_by_id.pop(cue_id, None)
-                    checkpoint.mark(cue_id, StageStatus.PENDING)
-                    checkpoint.save()
-                    save_manifest()
-                    continue
-                if decision.action not in {"edit", "accept_overflow", "destructive_omit"}:
-                    raise RuntimeError(f"{cue_id}: unsupported manual TTS review action {decision.action!r}") from failed_error
-                decision_display_text = (
-                    decision.display_text if decision.action == "edit" else _tts_display_text_for_segment(failed_segment)
-                )
-                decision_spoken_text = (
-                    decision.spoken_text if decision.action == "edit" else _tts_text_for_segment(failed_segment)
-                )
-                save_tts_interactive_override(
-                    ctx.paths,
-                    cue_id=cue_id,
-                    action=decision.action,
-                    display_text=decision_display_text,
-                    spoken_text=decision_spoken_text,
-                    cue_set_checksum=_cue_set_checksum(cues),
-                )
-                _apply_tts_override(
-                    failed_segment,
-                    {
-                        "action": decision.action,
-                        "display_text": decision_display_text,
-                        "spoken_text": decision_spoken_text,
-                    },
-                )
+            decision = tts_review_handler(review_request)
+            if decision.action in {"fail", "quit"}:
+                raise RuntimeError(f"{cue_id}: manual TTS review {decision.action}") from failed_error
+            if decision.action == "retry":
                 rows_by_id.pop(cue_id, None)
+                manual_failures.pop(cue_id, None)
                 checkpoint.mark(cue_id, StageStatus.PENDING)
                 checkpoint.save()
                 save_manifest()
                 continue
-            break
+            if decision.action not in {"edit", "accept_overflow", "accept_semantic", "destructive_omit"}:
+                raise RuntimeError(f"{cue_id}: unsupported manual TTS review action {decision.action!r}") from failed_error
+            accepted_attempt = semantic_acceptance_attempt(review_request) if decision.action == "accept_semantic" else None
+            if decision.action == "accept_semantic" and accepted_attempt is None:
+                raise RuntimeError(
+                    f"{cue_id}: semantic acceptance requires an existing failed audio attempt"
+                ) from failed_error
+            decision_display_text = (
+                decision.display_text if decision.action == "edit" else _tts_display_text_for_segment(failed_segment)
+            )
+            decision_spoken_text = (
+                decision.spoken_text if decision.action == "edit" else _tts_text_for_segment(failed_segment)
+            )
+            override = {
+                "action": decision.action,
+                "display_text": decision_display_text,
+                "spoken_text": decision_spoken_text,
+            }
+            if accepted_attempt is not None:
+                override["accepted_attempt"] = accepted_attempt
+            save_tts_interactive_override(
+                ctx.paths,
+                cue_id=cue_id,
+                action=decision.action,
+                display_text=decision_display_text,
+                spoken_text=decision_spoken_text,
+                cue_set_checksum=_cue_set_checksum(cues),
+                accepted_attempt=accepted_attempt,
+            )
+            _apply_tts_override(failed_segment, override)
+            rows_by_id.pop(cue_id, None)
+            manual_failures.pop(cue_id, None)
+            checkpoint.mark(cue_id, StageStatus.PENDING)
+            checkpoint.save()
+            save_manifest()
     else:
         for index, segment in pending:
             cue_id = str(segment["segment_id"])
@@ -3147,6 +3661,9 @@ def _apply_tts_override(segment: dict[str, object], override: dict[str, object])
     segment["tts_manual_action"] = action
     segment["display_text"] = str(override.get("display_text") or "")
     segment["spoken_text"] = str(override.get("spoken_text") or "")
+    accepted_attempt = override.get("accepted_attempt")
+    if isinstance(accepted_attempt, dict):
+        segment["tts_accepted_attempt"] = dict(accepted_attempt)
 
 
 def run_mixing(ctx: StageContext, copied_input: Path, tts_audio: Path, duration_ms: int) -> Path:

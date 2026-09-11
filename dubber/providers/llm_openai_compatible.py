@@ -7,15 +7,43 @@ from typing import Any
 import httpx
 
 from dubber.providers.retry import request_with_retries
+from dubber.llm.schema import schema_errors
 
 logger = logging.getLogger(__name__)
 
 
 class LLMStructuredOutputError(ValueError):
-    def __init__(self, message: str, *, content: str, body: str) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        content: str,
+        body: str,
+        kind: str = "structured_output",
+        validation_errors: list[str] | None = None,
+        network_attempts: int = 1,
+    ) -> None:
         super().__init__(message)
         self.content = content
         self.body = body
+        self.kind = kind
+        self.validation_errors = list(validation_errors or [])
+        self.network_attempts = network_attempts
+
+
+class LLMStructuredResult(dict[str, Any]):
+    def __init__(
+        self,
+        value: dict[str, Any],
+        *,
+        usage: dict[str, Any] | None = None,
+        schema_fallback: bool = False,
+        network_attempts: int = 1,
+    ) -> None:
+        super().__init__(value)
+        self.usage = usage or {}
+        self.schema_fallback = schema_fallback
+        self.network_attempts = network_attempts
 
 
 class OpenAICompatibleLLMProvider:
@@ -55,48 +83,108 @@ class OpenAICompatibleLLMProvider:
         *,
         response_name: str,
         response_description: str,
+        max_tokens: int | None = None,
+        schema_mode: str = "lean_fallback",
     ) -> dict[str, Any]:
         client = self.client or httpx.AsyncClient(timeout=self.request_timeout_sec)
         created_client = self.client is None
-        structured_system_prompt = self._structured_system_prompt(
-            system_prompt,
-            schema=schema,
-            response_name=response_name,
+        try:
+            embedded = schema_mode == "embedded"
+            fallback = False
+            response = await self._request_structured(
+                client,
+                system_prompt=self._structured_system_prompt(
+                    system_prompt, schema=schema, response_name=response_name
+                ) if embedded else system_prompt,
+                user_prompt=user_prompt,
+                schema=schema,
+                response_name=response_name,
+                response_description=response_description,
+                max_tokens=max_tokens,
+            )
+            usage = self._extract_usage(response)
+            try:
+                normalized = self._parse_structured_response(response, schema=schema)
+            except LLMStructuredOutputError as first_error:
+                fallback = True
+                response = await self._request_structured(
+                    client,
+                    system_prompt=self._structured_system_prompt(
+                        system_prompt, schema=schema, response_name=response_name
+                    ),
+                    user_prompt=self._repair_user_prompt(user_prompt, first_error),
+                    schema=schema,
+                    response_name=response_name,
+                    response_description=response_description,
+                    max_tokens=max_tokens,
+                )
+                usage = self._merge_usage(usage, self._extract_usage(response))
+                try:
+                    normalized = self._parse_structured_response(response, schema=schema)
+                except LLMStructuredOutputError as second_error:
+                    second_error.network_attempts = 2
+                    raise
+        finally:
+            if created_client:
+                await client.aclose()
+        return LLMStructuredResult(
+            normalized,
+            usage=usage,
+            schema_fallback=fallback,
+            network_attempts=2 if fallback else 1,
         )
+
+    async def _request_structured(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        schema: dict[str, Any],
+        response_name: str,
+        response_description: str,
+        max_tokens: int | None,
+    ) -> httpx.Response:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": response_name,
+                    "description": response_description,
+                    "schema": schema,
+                    "strict": True,
+                },
+            },
+        }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
 
         async def request() -> httpx.Response:
             return await client.post(
                 f"{self.base_url}/chat/completions",
                 headers={"Authorization": f"Bearer {self.api_key}"},
-                json={
-                    "model": self.model,
-                    "messages": [
-                        {"role": "system", "content": structured_system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    "temperature": 0,
-                    "response_format": {
-                        "type": "json_schema",
-                        "json_schema": {
-                            "name": response_name,
-                            "description": response_description,
-                            "schema": schema,
-                            "strict": True,
-                        },
-                    },
-                },
+                json=payload,
             )
 
-        try:
-            response = await request_with_retries(
-                request,
-                provider="llm",
-                max_attempts=self.max_attempts,
-                retry_delay_sec=self.retry_delay_sec,
-            )
-        finally:
-            if created_client:
-                await client.aclose()
+        return await request_with_retries(
+            request,
+            provider="llm",
+            max_attempts=self.max_attempts,
+            retry_delay_sec=self.retry_delay_sec,
+        )
+
+    def _parse_structured_response(
+        self,
+        response: httpx.Response,
+        *,
+        schema: dict[str, Any],
+    ) -> dict[str, Any]:
         content = self._extract_content(response)
         try:
             parsed = self._loads_json(content)
@@ -108,6 +196,7 @@ class OpenAICompatibleLLMProvider:
                 f"LLM response was not parseable JSON: {preview}",
                 content=content,
                 body=response.text,
+                kind="json_parse",
             ) from exc
         normalized = self._normalize_structured_json(parsed, schema=schema)
         if normalized is None:
@@ -123,11 +212,44 @@ class OpenAICompatibleLLMProvider:
                 f"LLM JSON response must be an object: {preview}",
                 content=content,
                 body=response.text,
+                kind="json_shape",
+            )
+        errors = schema_errors(normalized, schema)
+        if errors:
+            raise LLMStructuredOutputError(
+                "LLM JSON response failed schema validation: " + "; ".join(errors[:5]),
+                content=content,
+                body=response.text,
+                kind="schema_validation",
+                validation_errors=errors[:5],
             )
         return normalized
 
+    @staticmethod
+    def _repair_user_prompt(user_prompt: str, error: LLMStructuredOutputError) -> str:
+        issues = error.validation_errors or [str(error)]
+        invalid = error.content[:12_000]
+        return (
+            f"{user_prompt}\n\n"
+            "REPAIR ONLY: The previous JSON output failed validation. Correct its shape/fields "
+            "without changing the requested meaning or segment identities. Return JSON only.\n"
+            f"Validation issues: {'; '.join(issues[:5])}\n"
+            f"Previous invalid JSON/output:\n{invalid}"
+        )
+
     def _normalize_structured_json(self, parsed: Any, *, schema: dict[str, Any]) -> dict[str, Any] | None:
         if isinstance(parsed, dict):
+            array_property = self._single_required_array_property(schema)
+            if array_property is not None and schema_errors(parsed, schema):
+                properties = schema.get("properties")
+                property_schema = properties.get(array_property) if isinstance(properties, dict) else None
+                item_schema = property_schema.get("items") if isinstance(property_schema, dict) else None
+                if isinstance(item_schema, dict) and not schema_errors(parsed, item_schema):
+                    logger.warning(
+                        "llm returned one array item as the top-level JSON object; wrapping it in schema property %s",
+                        array_property,
+                    )
+                    return {array_property: [parsed]}
             return parsed
         array_property = self._single_required_array_property(schema)
         if isinstance(parsed, list) and array_property is not None:
@@ -160,9 +282,22 @@ class OpenAICompatibleLLMProvider:
     def _extract_content(self, response: httpx.Response) -> str:
         content_type = response.headers.get("content-type", "")
         if "text/event-stream" not in content_type and not response.text.lstrip().startswith("data:"):
-            payload = response.json()
-            choice = payload["choices"][0]
-            message = choice.get("message", {})
+            try:
+                payload = response.json()
+                if not isinstance(payload, dict):
+                    raise TypeError(f"top-level {type(payload).__name__}")
+                choices = payload.get("choices")
+                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                    raise TypeError("choices must be a non-empty object array")
+                choice = choices[0]
+                message = choice.get("message", {})
+            except (ValueError, TypeError, KeyError, IndexError) as exc:
+                raise LLMStructuredOutputError(
+                    "LLM response envelope is invalid",
+                    content="",
+                    body=response.text,
+                    kind="response_envelope",
+                ) from exc
             if isinstance(message, dict):
                 parsed = message.get("parsed")
                 if parsed is not None:
@@ -198,6 +333,41 @@ class OpenAICompatibleLLMProvider:
             logger.error("llm stream response did not include completion content body_preview=%r", self._preview(response.text))
             raise ValueError("LLM stream response did not include completion content")
         return content
+
+    def _extract_usage(self, response: httpx.Response) -> dict[str, Any]:
+        try:
+            payload = response.json()
+        except ValueError:
+            return {}
+        if isinstance(payload, dict) and isinstance(payload.get("usage"), dict):
+            return dict(payload["usage"])
+        return {}
+
+    def _merge_usage(self, first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(second)
+        for key in ("prompt_tokens", "input_tokens", "completion_tokens", "output_tokens", "total_tokens"):
+            values = [value for value in (first.get(key), second.get(key)) if isinstance(value, int)]
+            if values:
+                merged[key] = sum(values)
+        for key in ("prompt_tokens_details", "input_tokens_details"):
+            first_details = first.get(key)
+            second_details = second.get(key)
+            if not isinstance(first_details, dict) and not isinstance(second_details, dict):
+                continue
+            details = {**(first_details or {}), **(second_details or {})}
+            for detail_key in ("cached_tokens", "cached_tokens_count"):
+                values = [
+                    value
+                    for value in (
+                        (first_details or {}).get(detail_key),
+                        (second_details or {}).get(detail_key),
+                    )
+                    if isinstance(value, int)
+                ]
+                if values:
+                    details[detail_key] = sum(values)
+            merged[key] = details
+        return merged
 
     def _loads_json(self, content: str) -> Any:
         content = content.strip()
@@ -257,13 +427,4 @@ class OpenAICompatibleLLMProvider:
 
     def _structured_system_prompt(self, system_prompt: str, *, schema: dict[str, Any], response_name: str) -> str:
         schema_text = json.dumps(schema, ensure_ascii=False)
-        return (
-            f"{system_prompt}\n\n"
-            "Structured output contract:\n"
-            f"- Response name: {response_name}\n"
-            "- Return exactly one valid JSON object and nothing else.\n"
-            "- Do not include markdown fences, prose, explanations, headings, or bullet lists.\n"
-            "- The first non-whitespace character must be { and the last non-whitespace character must be }.\n"
-            "- The JSON object must conform to this JSON Schema:\n"
-            f"{schema_text}"
-        )
+        return f"{system_prompt}\n\nJSON Schema ({response_name}):\n{schema_text}"

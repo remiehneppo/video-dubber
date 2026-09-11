@@ -1,0 +1,28 @@
+{
+  "fixture": "job_d50dd6f77757",
+  "semantic_gate_units": 310,
+  "baseline": {
+    "prompt_chars": 8589390,
+    "estimated_input_tokens": 2147348,
+    "request_count": 454,
+    "max_prompt_chars": 96544
+  },
+  "optimized": {
+    "prompt_chars": 1035368,
+    "estimated_input_tokens": 258842,
+    "request_count": 183,
+    "max_prompt_chars": 11344
+  },
+  "reduction_ratio": 0.87946,
+  "caps": {
+    "max_prompt_chars": 40000,
+    "max_request_bytes": 98304
+  },
+  "measured_from": [
+    "config.resolved.json",
+    "artifacts/transcript.v1.json",
+    "artifacts/source_sentences.v2.json",
+    "artifacts/glossary.locked.json",
+    "artifacts/translated.v3.json"
+  ]
+}

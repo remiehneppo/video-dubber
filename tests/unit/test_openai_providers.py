@@ -287,7 +287,7 @@ def test_openai_compatible_llm_posts_chat_request_and_parses_json() -> None:
     assert seen["payload"]["model"] == "gpt-test"  # type: ignore[index]
     assert seen["payload"]["temperature"] == 0  # type: ignore[index]
     system_message = seen["payload"]["messages"][0]["content"]  # type: ignore[index]
-    assert "Return exactly one valid JSON object and nothing else" in system_message
+    assert system_message == "system"
     assert seen["response_format"]["type"] == "json_schema"
     assert seen["response_format"]["json_schema"]["name"] == "structured_output"
     assert seen["response_format"]["json_schema"]["strict"] is True
@@ -435,6 +435,83 @@ def test_openai_compatible_llm_wraps_top_level_array_for_single_array_property_s
     )
 
     assert result == {"segments": [{"segment_id": "seg_000001", "vi_text": "Xin chào"}]}
+
+
+def test_openai_compatible_llm_wraps_single_array_item_object() -> None:
+    requests = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "segment_id": "seg_000001",
+                                    "vi_text": "Xin chào",
+                                    "display_text": "Xin chào",
+                                    "used_terms": [],
+                                }
+                            ),
+                        }
+                    }
+                ]
+            },
+            request=request,
+        )
+
+    provider = OpenAICompatibleLLMProvider(
+        base_url="https://api.example.test/v1",
+        api_key="secret",
+        model="gpt-test",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+
+    result = asyncio.run(
+        provider.complete_structured_json(
+            "system",
+            "user",
+            schema={
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "segments": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "segment_id": {"type": "string"},
+                                "vi_text": {"type": "string"},
+                                "display_text": {"type": "string"},
+                                "used_terms": {"type": "array", "items": {"type": "string"}},
+                            },
+                            "required": ["segment_id", "vi_text", "display_text", "used_terms"],
+                        },
+                    }
+                },
+                "required": ["segments"],
+            },
+            response_name="translation_output",
+            response_description="Translation output",
+        )
+    )
+
+    assert result == {
+        "segments": [
+            {
+                "segment_id": "seg_000001",
+                "vi_text": "Xin chào",
+                "display_text": "Xin chào",
+                "used_terms": [],
+            }
+        ]
+    }
+    assert requests == 1
 
 
 def test_openai_compatible_llm_reports_non_object_json_with_context() -> None:

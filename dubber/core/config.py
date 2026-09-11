@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from dubber.core.models import ASRChunkingConfig, ASRServiceConfig, DubberConfig, DubbingCueConfig, InputConfig, LLMServiceConfig, MixingConfig, ProjectConfig, RuntimeConfig, SourceNormalizationConfig, SubtitleConfig, TranslationConfig, TranscriptSegmentationConfig, TTSServiceConfig, VadConfig
+from dubber.core.models import ASRChunkingConfig, ASRServiceConfig, DubberConfig, DubbingCueConfig, InputConfig, LLMOptimizationConfig, LLMServiceConfig, MixingConfig, ProjectConfig, RuntimeConfig, SourceNormalizationConfig, SubtitleConfig, TranslationConfig, TranscriptSegmentationConfig, TTSServiceConfig, VadConfig
 
 
 def load_config(path: Path | str) -> DubberConfig:
@@ -35,6 +35,11 @@ def load_config_mapping(raw: dict[str, Any]) -> DubberConfig:
     transcript_segmentation = raw.get("transcript_segmentation", {})
     asr_chunking_config = _load_asr_chunking_config(asr_chunking)
     llm_service = raw.get("llm_service", {})
+    llm_optimization = raw.get("llm_optimization", {})
+    _reject_unknown_keys(llm_optimization, {
+        "enabled", "max_prompt_chars", "max_request_bytes",
+        "semantic_gate_batch_size", "usage_telemetry", "schema_mode",
+    }, "llm_optimization")
     tts_service = raw.get("tts_service", {})
     if "clause_pause_threshold_ms" in tts_service:
         raise ValueError(
@@ -145,6 +150,14 @@ def load_config_mapping(raw: dict[str, Any]) -> DubberConfig:
             api_key=str(llm_service.get("api_key", "")),
             model=str(llm_service.get("model", "gpt-4o-mini")),
             temperature=float(llm_service.get("temperature", 0.3)),
+        ),
+        llm_optimization=LLMOptimizationConfig(
+            enabled=bool(llm_optimization.get("enabled", False)),
+            max_prompt_chars=int(llm_optimization.get("max_prompt_chars", 40_000)),
+            max_request_bytes=int(llm_optimization.get("max_request_bytes", 98_304)),
+            semantic_gate_batch_size=int(llm_optimization.get("semantic_gate_batch_size", 8)),
+            usage_telemetry=bool(llm_optimization.get("usage_telemetry", True)),
+            schema_mode=str(llm_optimization.get("schema_mode", "embedded")),
         ),
         tts_service=TTSServiceConfig(
             provider=str(tts_service.get("provider", "openai_compatible")),

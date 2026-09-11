@@ -1,18 +1,177 @@
 from __future__ import annotations
 
+import logging
 import os
+import uuid
+from collections.abc import Sequence
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, WebSocket
-from fastapi.responses import FileResponse
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, WebSocket
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
 
+from dubber.core.config import load_config
+from dubber.core.enums import JobStatus, StageName, StageStatus
 from dubber.core.io import read_json, write_json_atomic
+from dubber.core.paths import WorkspacePaths
+from dubber.orchestrator.checkpoint_store import CheckpointStore
+from dubber.pipeline.job_manager import JobManager, RunOptions
+from dubber.providers.factory import validate_provider_config
+from dubber.tts.web_review import (
+    PersistentTTSReviewHandler,
+    TTSReviewConflict,
+    decide_tts_review,
+    is_tts_review_recoverable,
+    load_tts_review,
+    recover_tts_review,
+    resolve_review_audio,
+)
 
 
-def create_app(workspace_dir: str | Path = "workspace") -> FastAPI:
+STATIC_DIR = Path(__file__).with_name("static")
+UPLOAD_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+DEFAULT_MAX_UPLOAD_BYTES = 20 * 1024 * 1024 * 1024
+logger = logging.getLogger(__name__)
+
+
+class TTSReviewDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    review_id: str = Field(min_length=1, max_length=128)
+    cue_id: str = Field(min_length=1, max_length=200)
+    action: Literal["edit", "retry", "accept_semantic"]
+    display_text: str | None = Field(default=None, max_length=20000)
+    spoken_text: str | None = Field(default=None, max_length=20000)
+    attempt_id: str | None = Field(default=None, max_length=128)
+
+
+class SourceJobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    root_id: int = Field(ge=0)
+    relative_path: str = Field(min_length=1, max_length=4096)
+    provider_mode: Literal["mock", "openai_compatible"] = "mock"
+    domain: str | None = Field(default=None, max_length=100)
+    domain_profile: str | None = Field(default=None, max_length=200)
+    glossary_review: bool = False
+
+
+def create_app(
+    workspace_dir: str | Path = "workspace",
+    trusted_dirs: Sequence[str | Path] | None = None,
+    config_path: str | Path | None = None,
+) -> FastAPI:
     workspace = Path(workspace_dir)
-    app = FastAPI(title="Video Dubber Monitor")
+    app_started_at = datetime.now(timezone.utc)
+    trusted_roots = _resolve_trusted_dirs(trusted_dirs)
+    selected_config_path = Path(config_path) if config_path is not None else None
+    app = FastAPI(title="Video Dubber Studio")
+
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+    @app.get("/", include_in_schema=False)
+    def studio() -> FileResponse:
+        index = STATIC_DIR / "index.html"
+        if not index.exists():
+            raise HTTPException(status_code=503, detail="Web UI assets are missing")
+        return FileResponse(index, media_type="text/html")
+
+    @app.get("/api/meta")
+    def get_meta() -> dict[str, Any]:
+        return {
+            "provider_modes": ["mock", "openai_compatible"],
+            "stages": [stage.value for stage in StageName],
+            "max_upload_bytes": _max_upload_bytes(),
+            "trusted_dirs": [
+                {"id": index, "name": root.name or str(root)}
+                for index, root in enumerate(trusted_roots)
+            ],
+        }
+
+    @app.get("/api/sources")
+    def browse_sources(
+        root_id: int = Query(0, ge=0),
+        path: str = Query("", max_length=4096),
+    ) -> dict[str, Any]:
+        directory, root = _trusted_path(trusted_roots, root_id, path, expected="directory")
+        entries: list[dict[str, Any]] = []
+        try:
+            children = list(directory.iterdir())
+        except OSError as exc:
+            raise HTTPException(status_code=403, detail="Trusted directory cannot be read") from exc
+        for child in children:
+            if child.name.startswith(".") or child.is_symlink():
+                continue
+            try:
+                resolved = child.resolve(strict=True)
+            except (OSError, RuntimeError):
+                continue
+            if not _is_within(resolved, root):
+                continue
+            relative = resolved.relative_to(root).as_posix()
+            if resolved.is_dir():
+                entries.append({
+                    "type": "directory",
+                    "name": child.name,
+                    "path": relative,
+                })
+            elif resolved.is_file() and resolved.suffix.lower() in UPLOAD_EXTENSIONS:
+                stat = resolved.stat()
+                entries.append({
+                    "type": "video",
+                    "name": child.name,
+                    "path": relative,
+                    "size": stat.st_size,
+                    "modified_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+                })
+        entries.sort(key=lambda item: (item["type"] != "directory", str(item["name"]).casefold()))
+        current = directory.relative_to(root).as_posix()
+        return {
+            "root_id": root_id,
+            "root_name": root.name or str(root),
+            "path": "" if current == "." else current,
+            "parent": None if directory == root else directory.parent.relative_to(root).as_posix(),
+            "entries": entries,
+        }
+
+    @app.post("/api/jobs/from-source", status_code=202)
+    def create_job_from_source(
+        payload: SourceJobRequest,
+        background_tasks: BackgroundTasks,
+    ) -> JSONResponse:
+        input_path, _ = _trusted_path(
+            trusted_roots,
+            payload.root_id,
+            payload.relative_path,
+            expected="video",
+        )
+        _preflight_provider(payload.provider_mode, selected_config_path)
+        job_id = f"job_{uuid.uuid4().hex[:12]}"
+        _create_pending_job(workspace, job_id, input_path.name)
+        background_tasks.add_task(
+            _run_source_job,
+            workspace,
+            input_path,
+            job_id,
+            payload.provider_mode,
+            payload.domain,
+            payload.domain_profile,
+            payload.glossary_review,
+            selected_config_path,
+        )
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job_id": job_id,
+                "status": "queued",
+                "filename": input_path.name,
+                "source": "trusted_dir",
+            },
+        )
 
     @app.get("/api/jobs")
     def list_jobs() -> dict[str, list[dict[str, Any]]]:
@@ -21,15 +180,92 @@ def create_app(workspace_dir: str | Path = "workspace") -> FastAPI:
             state_paths = list(workspace.glob("*/job_state.json")) + list(workspace.glob("batch_*/jobs/*/job_state.json"))
             for state_path in sorted(state_paths):
                 state = read_json(state_path)
-                jobs.append(
-                    {
-                        "job_id": state["job_id"],
-                        "status": state["status"],
-                        "current_stage": state["current_stage"],
-                        "updated_at": state["updated_at"],
-                    }
-                )
+                job_dir = state_path.parent
+                stages = state.get("stages", {})
+                completed_stages = sum(
+                    1 for stage in stages.values()
+                    if isinstance(stage, dict) and stage.get("status") == "completed"
+                ) if isinstance(stages, dict) else 0
+                total_stages = len(StageName)
+                jobs.append({
+                    "job_id": state["job_id"],
+                    "video_name": _video_name(job_dir, state),
+                    "status": state["status"],
+                    "current_stage": state.get("current_stage"),
+                    "updated_at": state["updated_at"],
+                    "progress": round((completed_stages / total_stages) * 100),
+                    "completed_stages": completed_stages,
+                    "total_stages": total_stages,
+                    "has_output": bool(list((job_dir / "output").glob("*_vi.mp4"))),
+                    "needs_review": state.get("status") == "waiting_review",
+                    "review_kind": _job_review_kind(job_dir, state),
+                    "interrupted_recoverable": _is_interrupted_running_job(state, app_started_at),
+                    "tts_review_recoverable": (
+                        state.get("status") == "failed"
+                        and state.get("current_stage") == StageName.TTS.value
+                        and is_tts_review_recoverable(
+                            WorkspacePaths.create(job_dir.parent, job_dir.name, create_dirs=False)
+                        )
+                    ),
+                    "batch_id": _batch_id_for_job(workspace, job_dir),
+                    "last_error": state.get("last_error"),
+                })
         return {"jobs": jobs}
+
+    @app.post("/api/jobs", status_code=202)
+    async def create_job(
+        request: Request,
+        background_tasks: BackgroundTasks,
+        filename: str = Query(..., min_length=1, max_length=255),
+        provider_mode: str = Query("mock", pattern="^(mock|openai_compatible)$"),
+        domain: str | None = Query(None, max_length=100),
+        domain_profile: str | None = Query(None, max_length=200),
+        glossary_review: bool = False,
+    ) -> JSONResponse:
+        safe_name = Path(filename).name
+        if safe_name != filename or Path(safe_name).suffix.lower() not in UPLOAD_EXTENSIONS:
+            raise HTTPException(status_code=400, detail="Unsupported or unsafe video filename")
+        content_type = request.headers.get("content-type", "")
+        if content_type and not (content_type.startswith("video/") or content_type == "application/octet-stream"):
+            raise HTTPException(status_code=415, detail="Expected a video or binary request body")
+
+        _preflight_provider(provider_mode, selected_config_path)
+        job_id = f"job_{uuid.uuid4().hex[:12]}"
+        upload_dir = workspace / "_uploads"
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        upload_path = upload_dir / f"{job_id}_{safe_name}"
+        partial_path = upload_path.with_suffix(upload_path.suffix + ".part")
+        received = 0
+        try:
+            with partial_path.open("wb") as output:
+                async for chunk in request.stream():
+                    received += len(chunk)
+                    if received > _max_upload_bytes():
+                        raise HTTPException(status_code=413, detail="Video exceeds the configured upload limit")
+                    output.write(chunk)
+            if received == 0:
+                raise HTTPException(status_code=400, detail="Uploaded video is empty")
+            partial_path.replace(upload_path)
+        except Exception:
+            partial_path.unlink(missing_ok=True)
+            raise
+
+        _create_pending_job(workspace, job_id, safe_name)
+        background_tasks.add_task(
+            _run_uploaded_job,
+            workspace,
+            upload_path,
+            job_id,
+            provider_mode,
+            domain,
+            domain_profile,
+            glossary_review,
+            selected_config_path,
+        )
+        return JSONResponse(
+            status_code=202,
+            content={"job_id": job_id, "status": "queued", "filename": safe_name},
+        )
 
     @app.get("/api/batches")
     def list_batches() -> dict[str, list[dict[str, Any]]]:
@@ -58,13 +294,93 @@ def create_app(workspace_dir: str | Path = "workspace") -> FastAPI:
     async def job_progress(websocket: WebSocket, job_id: str) -> None:
         await websocket.accept()
         try:
-            await websocket.send_json(_read_job_state(workspace, job_id))
+            await websocket.send_json(_read_job_state(workspace, job_id, app_started_at=app_started_at))
         finally:
             await websocket.close()
 
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id: str) -> dict[str, Any]:
-        return _read_job_state(workspace, job_id)
+        return _read_job_state(workspace, job_id, app_started_at=app_started_at)
+
+    @app.get("/api/jobs/{job_id}/resume-plan")
+    def get_resume_plan(
+        job_id: str,
+        from_stage: StageName | None = None,
+        no_cache: bool = False,
+    ) -> dict[str, Any]:
+        _ensure_job_exists(_job_dir(workspace, job_id))
+        try:
+            return JobManager().plan_resume(
+                workspace,
+                job_id,
+                from_stage=from_stage,
+                no_cache=no_cache,
+            ).to_dict()
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/jobs/{job_id}/recover-interrupted")
+    def recover_interrupted_job(job_id: str) -> dict[str, Any]:
+        job_dir = _job_dir(workspace, job_id)
+        _ensure_job_exists(job_dir)
+        state = read_json(job_dir / "job_state.json")
+        if state.get("status") != JobStatus.RUNNING.value:
+            raise HTTPException(status_code=409, detail="Job is not running")
+        if not _is_interrupted_running_job(state, app_started_at):
+            raise HTTPException(status_code=409, detail="Job was updated recently and may still be running")
+        store = CheckpointStore.load(job_dir / "job_state.json")
+        stage = next(
+            (
+                candidate
+                for candidate in StageName
+                if store.state.stages[candidate].status != StageStatus.COMPLETED
+            ),
+            store.state.current_stage,
+        )
+        progress = store.state.stages[stage]
+        error = (
+            f"Interrupted during {stage.value} after the Web UI process stopped; "
+            "resume from the existing checkpoint."
+        )
+        store.mark_stage(
+            stage,
+            StageStatus.FAILED,
+            artifact=progress.artifact,
+            done=progress.done,
+            total=progress.total,
+            error=error,
+        )
+        store.mark_job(JobStatus.FAILED, error=error)
+        store.save()
+        recovered = _read_job_state(workspace, job_id, app_started_at=app_started_at)
+        return {
+            "job_id": job_id,
+            "status": recovered["status"],
+            "current_stage": recovered["current_stage"],
+            "checkpoint_preserved": True,
+            "job": recovered,
+        }
+
+    @app.post("/api/jobs/{job_id}/resume", status_code=202)
+    def resume_job(
+        job_id: str,
+        background_tasks: BackgroundTasks,
+        from_stage: StageName | None = None,
+        no_cache: bool = False,
+    ) -> JSONResponse:
+        state = _read_job_state(workspace, job_id)
+        if state.get("status") == "running":
+            raise HTTPException(status_code=409, detail="Job is already running")
+        background_tasks.add_task(_resume_job, workspace, job_id, from_stage, no_cache)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job_id": job_id,
+                "status": "queued",
+                "from_stage": from_stage.value if from_stage else None,
+                "no_cache": no_cache,
+            },
+        )
 
     @app.get("/api/jobs/{job_id}/qa")
     def get_job_qa(job_id: str) -> dict[str, Any]:
@@ -93,14 +409,58 @@ def create_app(workspace_dir: str | Path = "workspace") -> FastAPI:
         locked_path = artifacts_dir / "review.locked.json"
         if not required_path.exists() and not locked_path.exists():
             raise HTTPException(status_code=404, detail="Review artifact not found")
-        required = read_json(required_path) if required_path.exists() else None
+        raw_required = read_json(required_path) if required_path.exists() else None
+        required, advisories = _partition_translation_review(raw_required)
+        locked = read_json(locked_path) if locked_path.exists() else None
+        has_required_cues = isinstance(required, dict) and bool(required.get("cues"))
+        locked_covers_required = has_required_cues and _review_lock_covers_required(required, locked)
+        status = (
+            "locked" if locked_covers_required
+            else "required" if has_required_cues
+            else "advisory" if advisories
+            else "locked"
+        )
+        return {
+            "job_id": job_id,
+            "status": status,
+            "required": required,
+            "locked": locked,
+            "locked_covers_required": locked_covers_required,
+            "advisories": advisories,
+        }
+
+    @app.get("/api/jobs/{job_id}/glossary-review")
+    def get_glossary_review(job_id: str) -> dict[str, Any]:
+        job_dir = _job_dir(workspace, job_id)
+        _ensure_job_exists(job_dir)
+        artifacts_dir = job_dir / "artifacts"
+        draft_path = artifacts_dir / "glossary.draft.json"
+        locked_path = artifacts_dir / "glossary.locked.json"
+        if not draft_path.exists() and not locked_path.exists():
+            raise HTTPException(status_code=404, detail="Glossary review artifact not found")
+        draft = read_json(draft_path) if draft_path.exists() else None
         locked = read_json(locked_path) if locked_path.exists() else None
         return {
             "job_id": job_id,
-            "status": "locked" if locked is not None else "required",
-            "required": required,
+            "status": "locked" if locked is not None else "draft",
+            "draft": draft,
             "locked": locked,
         }
+
+    @app.put("/api/jobs/{job_id}/glossary-review")
+    def lock_glossary_review(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        job_dir = _job_dir(workspace, job_id)
+        _ensure_job_exists(job_dir)
+        draft_path = job_dir / "artifacts" / "glossary.draft.json"
+        if not draft_path.exists():
+            raise HTTPException(status_code=404, detail="Glossary draft not found")
+        draft = read_json(draft_path)
+        if not isinstance(draft, dict):
+            raise HTTPException(status_code=409, detail="Glossary draft is invalid")
+        locked = _glossary_locked_payload(payload, draft=draft)
+        locked_path = job_dir / "artifacts" / "glossary.locked.json"
+        write_json_atomic(locked_path, locked)
+        return {"job_id": job_id, "status": "locked", "locked": locked}
 
     @app.put("/api/jobs/{job_id}/review")
     def lock_job_review(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -117,7 +477,307 @@ def create_app(workspace_dir: str | Path = "workspace") -> FastAPI:
             "locked": locked,
         }
 
+    @app.get("/api/jobs/{job_id}/tts-review")
+    def get_tts_review(job_id: str) -> dict[str, object]:
+        job_dir = _job_dir(workspace, job_id)
+        _ensure_job_exists(job_dir)
+        try:
+            return load_tts_review(_paths_for_job_dir(job_dir))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/jobs/{job_id}/tts-review/decisions")
+    def decide_tts_review_api(
+        job_id: str,
+        payload: TTSReviewDecisionRequest,
+        background_tasks: BackgroundTasks,
+    ) -> JSONResponse:
+        job_dir = _job_dir(workspace, job_id)
+        _ensure_job_exists(job_dir)
+        try:
+            artifact, should_resume, newly_decided = decide_tts_review(
+                _paths_for_job_dir(job_dir),
+                review_id=payload.review_id,
+                cue_id=payload.cue_id,
+                action=payload.action,
+                display_text=payload.display_text,
+                spoken_text=payload.spoken_text,
+                attempt_id=payload.attempt_id,
+            )
+        except TTSReviewConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if should_resume and newly_decided:
+            background_tasks.add_task(_resume_job, workspace, job_id, None, False)
+        return JSONResponse(
+            status_code=202 if should_resume and newly_decided else 200,
+            content={
+                "job_id": job_id,
+                "review_id": artifact["review_id"],
+                "review_status": artifact["status"],
+                "resume_queued": bool(should_resume and newly_decided),
+                "idempotent": not newly_decided,
+                "review": artifact,
+            },
+        )
+
+    @app.get("/api/jobs/{job_id}/tts-review/audio/{cue_id}/{attempt_id}")
+    def get_tts_review_audio(job_id: str, cue_id: str, attempt_id: str) -> FileResponse:
+        job_dir = _job_dir(workspace, job_id)
+        _ensure_job_exists(job_dir)
+        try:
+            audio_path = resolve_review_audio(_paths_for_job_dir(job_dir), cue_id, attempt_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return FileResponse(audio_path, media_type="audio/wav", filename=audio_path.name)
+
+    @app.post("/api/jobs/{job_id}/tts-review/recover")
+    def recover_tts_review_api(job_id: str) -> dict[str, object]:
+        job_dir = _job_dir(workspace, job_id)
+        _ensure_job_exists(job_dir)
+        paths = _paths_for_job_dir(job_dir)
+        try:
+            artifact = recover_tts_review(paths)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        store = CheckpointStore.load(paths.job_state_file)
+        progress = store.state.stages[StageName.TTS]
+        store.mark_stage(
+            StageName.TTS,
+            StageStatus.WAITING_REVIEW,
+            done=progress.done,
+            total=progress.total,
+        )
+        store.mark_job(JobStatus.WAITING_REVIEW)
+        store.save()
+        return {"job_id": job_id, "review": artifact, "provider_calls": 0}
+
     return app
+
+
+def _web_job_manager() -> JobManager:
+    manager = JobManager()
+    manager.tts_review_handler = PersistentTTSReviewHandler()
+    return manager
+
+
+def _run_source_job(
+    workspace: Path,
+    input_path: Path,
+    job_id: str,
+    provider_mode: str,
+    domain: str | None,
+    domain_profile: str | None,
+    glossary_review: bool,
+    config_path: Path | None,
+) -> None:
+    try:
+        _web_job_manager().run(RunOptions(
+            input_path=input_path,
+            workspace_dir=workspace,
+            config_path=config_path,
+            domain=domain or None,
+            domain_profile=domain_profile or None,
+            provider_mode=provider_mode,
+            glossary_review=glossary_review,
+            job_id=job_id,
+        ))
+    except Exception as exc:
+        _mark_job_failed(workspace, job_id, input_path.name, exc)
+
+
+def _run_uploaded_job(
+    workspace: Path,
+    upload_path: Path,
+    job_id: str,
+    provider_mode: str,
+    domain: str | None,
+    domain_profile: str | None,
+    glossary_review: bool,
+    config_path: Path | None,
+) -> None:
+    try:
+        try:
+            _web_job_manager().run(RunOptions(
+                input_path=upload_path,
+                workspace_dir=workspace,
+                config_path=config_path,
+                domain=domain or None,
+                domain_profile=domain_profile or None,
+                provider_mode=provider_mode,
+                glossary_review=glossary_review,
+                job_id=job_id,
+            ))
+        except Exception as exc:
+            _mark_job_failed(workspace, job_id, upload_path.name, exc)
+    finally:
+        upload_path.unlink(missing_ok=True)
+
+
+def _preflight_provider(provider_mode: str, config_path: Path | None) -> None:
+    if provider_mode != "openai_compatible":
+        return
+    try:
+        validate_provider_config(load_config(config_path or Path("config.example.yaml")))
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _create_pending_job(workspace: Path, job_id: str, input_name: str) -> None:
+    paths = WorkspacePaths.create(workspace, job_id)
+    store = CheckpointStore.create(
+        paths.job_state_file,
+        job_id=job_id,
+        input_file=Path(input_name),
+    )
+    store.mark_job(JobStatus.PENDING)
+    store.save()
+
+
+def _mark_job_failed(workspace: Path, job_id: str, input_name: str, exc: Exception) -> None:
+    paths = WorkspacePaths.create(workspace, job_id)
+    store = (
+        CheckpointStore.load(paths.job_state_file)
+        if paths.job_state_file.exists()
+        else CheckpointStore.create(paths.job_state_file, job_id=job_id, input_file=Path(input_name))
+    )
+    error = f"{type(exc).__name__}: {exc}".replace("\n", " ")[:1000]
+    store.mark_job(JobStatus.FAILED, error=error)
+    store.save()
+
+
+def _resume_job(workspace: Path, job_id: str, from_stage: StageName | None, no_cache: bool) -> None:
+    try:
+        _web_job_manager().resume(
+            workspace, job_id, from_stage=from_stage, no_cache=no_cache
+        )
+    except Exception as exc:
+        state_path = workspace / job_id / "job_state.json"
+        input_name = "input/video.mp4"
+        if state_path.exists():
+            state = read_json(state_path)
+            input_name = str(state.get("input_file") or input_name)
+        _mark_job_failed(workspace, job_id, Path(input_name).name, exc)
+        logger.exception("background resume failed for job %s", job_id)
+
+
+def _resolve_trusted_dirs(trusted_dirs: Sequence[str | Path] | None) -> tuple[Path, ...]:
+    configured: Sequence[str | Path]
+    if trusted_dirs is None:
+        configured = tuple(
+            item for item in os.environ.get("VIDEO_DUBBER_TRUSTED_DIRS", "").split(os.pathsep)
+            if item
+        )
+    else:
+        configured = trusted_dirs
+    roots: list[Path] = []
+    for configured_dir in configured:
+        try:
+            root = Path(configured_dir).expanduser().resolve(strict=True)
+        except OSError as exc:
+            raise ValueError(f"Trusted directory does not exist: {configured_dir}") from exc
+        if not root.is_dir():
+            raise ValueError(f"Trusted directory is not a directory: {configured_dir}")
+        if root not in roots:
+            roots.append(root)
+    return tuple(roots)
+
+
+def _trusted_path(
+    trusted_roots: tuple[Path, ...],
+    root_id: int,
+    relative_path: str,
+    *,
+    expected: Literal["directory", "video"],
+) -> tuple[Path, Path]:
+    if isinstance(root_id, bool) or root_id < 0 or root_id >= len(trusted_roots):
+        raise HTTPException(status_code=404, detail="Trusted directory not found")
+    if "\x00" in relative_path:
+        raise HTTPException(status_code=400, detail="Invalid source path")
+    relative = Path(relative_path)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise HTTPException(status_code=400, detail="Source path must stay inside the trusted directory")
+    root = trusted_roots[root_id]
+    try:
+        resolved = (root / relative).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(status_code=404, detail="Source path not found") from exc
+    if not _is_within(resolved, root):
+        raise HTTPException(status_code=400, detail="Source path escapes the trusted directory")
+    if expected == "directory" and not resolved.is_dir():
+        raise HTTPException(status_code=400, detail="Source path is not a directory")
+    if expected == "video":
+        if not resolved.is_file() or resolved.suffix.lower() not in UPLOAD_EXTENSIONS:
+            raise HTTPException(status_code=400, detail="Source path is not a supported video")
+        candidate = root / relative
+        if candidate.is_symlink():
+            raise HTTPException(status_code=400, detail="Video symlinks are not allowed")
+    return resolved, root
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def _is_interrupted_running_job(state: dict[str, Any], app_started_at: datetime) -> bool:
+    if state.get("status") != JobStatus.RUNNING.value:
+        return False
+    updated_at = str(state.get("updated_at") or "").strip()
+    if not updated_at:
+        return False
+    try:
+        updated = datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if updated.tzinfo is None:
+        updated = updated.replace(tzinfo=timezone.utc)
+    return updated.astimezone(timezone.utc) < app_started_at
+
+
+def _max_upload_bytes() -> int:
+    raw = os.environ.get("VIDEO_DUBBER_MAX_UPLOAD_BYTES")
+    if raw is None:
+        return DEFAULT_MAX_UPLOAD_BYTES
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_MAX_UPLOAD_BYTES
+    return value if value > 0 else DEFAULT_MAX_UPLOAD_BYTES
+
+
+def _batch_id_for_job(workspace: Path, job_dir: Path) -> str | None:
+    try:
+        relative = job_dir.relative_to(workspace)
+    except ValueError:
+        return None
+    if len(relative.parts) >= 3 and relative.parts[0].startswith("batch_") and relative.parts[1] == "jobs":
+        return relative.parts[0]
+    return None
+
+
+def _paths_for_job_dir(job_dir: Path) -> WorkspacePaths:
+    return WorkspacePaths.create(job_dir.parent, job_dir.name, create_dirs=False)
+
+
+def _job_review_kind(job_dir: Path, state: dict[str, Any]) -> str | None:
+    tts_path = job_dir / "artifacts" / "tts_review.required.json"
+    if tts_path.exists():
+        try:
+            if read_json(tts_path).get("status") == "pending":
+                return "tts"
+        except (OSError, ValueError):
+            pass
+    if state.get("status") == "waiting_review":
+        glossary_draft = job_dir / "artifacts" / "glossary.draft.json"
+        if state.get("current_stage") == StageName.GLOSSARY.value and glossary_draft.exists():
+            return "glossary"
+        return "translation"
+    return None
 
 
 def _job_dir(workspace: Path, job_id: str) -> Path:
@@ -137,11 +797,105 @@ def _ensure_job_exists(job_dir: Path) -> None:
         raise HTTPException(status_code=404, detail="Job not found")
 
 
-def _read_job_state(workspace: Path, job_id: str) -> dict[str, Any]:
+def _read_job_state(
+    workspace: Path,
+    job_id: str,
+    *,
+    app_started_at: datetime | None = None,
+) -> dict[str, Any]:
     job_dir = _job_dir(workspace, job_id)
     _ensure_job_exists(job_dir)
-    return read_json(job_dir / "job_state.json")
+    state = read_json(job_dir / "job_state.json")
+    state["video_name"] = _video_name(job_dir, state)
+    state["interrupted_recoverable"] = (
+        _is_interrupted_running_job(state, app_started_at)
+        if app_started_at is not None
+        else False
+    )
+    return state
 
+
+def _video_name(job_dir: Path, state: dict[str, Any]) -> str | None:
+    input_file = str(state.get("input_file") or "").strip()
+    if input_file:
+        return Path(input_file).name
+    input_dir = job_dir / "input"
+    if input_dir.exists():
+        candidates = sorted(
+            path for path in input_dir.iterdir()
+            if path.is_file() and path.suffix.lower() in UPLOAD_EXTENSIONS
+        )
+        if candidates:
+            return candidates[0].name
+    return None
+
+
+
+
+def _partition_translation_review(required: Any) -> tuple[Any, list[dict[str, Any]]]:
+    if not isinstance(required, dict):
+        return required, []
+    raw_cues = required.get("cues")
+    if not isinstance(raw_cues, list):
+        return required, []
+    actionable: list[dict[str, Any]] = []
+    advisories: list[dict[str, Any]] = []
+    for raw_cue in raw_cues:
+        if not isinstance(raw_cue, dict):
+            actionable.append(raw_cue)
+            continue
+        trigger_ids = [str(item) for item in raw_cue.get("review_trigger_ids", [])]
+        blocking_ids = [item for item in trigger_ids if item != "risk:tts_timing_density_high"]
+        if trigger_ids and not blocking_ids:
+            advisories.append(dict(raw_cue))
+            continue
+        cue = dict(raw_cue)
+        cue["review_trigger_ids"] = blocking_ids
+        actionable.append(cue)
+    return {**required, "cues": actionable}, advisories
+
+def _review_lock_covers_required(required: Any, locked: Any) -> bool:
+    if not isinstance(locked, dict):
+        return False
+    if not isinstance(required, dict):
+        return True
+    required_checksum = str(required.get("cue_set_checksum") or "")
+    locked_checksum = str(locked.get("cue_set_checksum") or "")
+    if required_checksum and locked_checksum and required_checksum != locked_checksum:
+        return False
+    required_profile = str(required.get("domain_profile") or "")
+    locked_profile = str(locked.get("domain_profile") or "")
+    if required_profile and locked_profile and required_profile != locked_profile:
+        return False
+    required_cues = required.get("cues")
+    locked_cues = locked.get("cues")
+    if not isinstance(required_cues, list) or not isinstance(locked_cues, list):
+        return False
+    locked_by_id = {
+        str(cue.get("cue_id") or ""): cue
+        for cue in locked_cues
+        if isinstance(cue, dict) and str(cue.get("cue_id") or "")
+    }
+    for required_cue in required_cues:
+        if not isinstance(required_cue, dict):
+            return False
+        cue_id = str(required_cue.get("cue_id") or "")
+        locked_cue = locked_by_id.get(cue_id)
+        if not cue_id or locked_cue is None:
+            return False
+        required_triggers = {
+            str(trigger_id)
+            for trigger_id in required_cue.get("review_trigger_ids", [])
+            if str(trigger_id).strip()
+        }
+        approved_triggers = {
+            str(trigger_id)
+            for trigger_id in locked_cue.get("review_trigger_ids", [])
+            if str(trigger_id).strip()
+        }
+        if not required_triggers.issubset(approved_triggers):
+            return False
+    return True
 
 def _review_locked_payload(payload: dict[str, Any], *, required: dict[str, Any]) -> dict[str, Any]:
     cues = payload.get("cues")
@@ -167,12 +921,17 @@ def _review_locked_payload(payload: dict[str, Any], *, required: dict[str, Any])
         for field in ("source_text_normalized", "display_text", "spoken_text"):
             if field in overrides:
                 allowed_overrides[field] = str(overrides[field])
+        required_cue = required_by_id.get(cue_id, {})
+        required_overrides = required_cue.get("review_overrides", required_cue)
+        if not isinstance(required_overrides, dict):
+            required_overrides = {}
         for field in ("start_ms", "end_ms"):
             if field in overrides:
                 value = overrides[field]
                 if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                     raise HTTPException(status_code=400, detail=f"Review cue {cue_id} {field} must be a non-negative integer")
-                allowed_overrides[field] = value
+                if value != required_overrides.get(field):
+                    allowed_overrides[field] = value
         if "protected_spans" in overrides:
             if not isinstance(overrides["protected_spans"], list):
                 raise HTTPException(status_code=400, detail=f"Review cue {cue_id} protected_spans must be an array")
@@ -183,7 +942,6 @@ def _review_locked_payload(payload: dict[str, Any], *, required: dict[str, Any])
             "cue_id": cue_id,
             "review_overrides": allowed_overrides,
         }
-        required_cue = required_by_id.get(cue_id, {})
         review_trigger_ids = required_cue.get("review_trigger_ids", [])
         if isinstance(review_trigger_ids, list):
             locked_cue["review_trigger_ids"] = [
@@ -198,6 +956,62 @@ def _review_locked_payload(payload: dict[str, Any], *, required: dict[str, Any])
     for field in ("domain_profile", "review_scope", "cue_set_checksum"):
         if field in required and required[field] is not None:
             locked[field] = required[field]
+    return locked
+
+
+def _glossary_locked_payload(payload: dict[str, Any], *, draft: dict[str, Any]) -> dict[str, Any]:
+    terms = payload.get("terms")
+    if not isinstance(terms, list):
+        raise HTTPException(status_code=400, detail="Glossary lock must include a terms array")
+    draft_terms = draft.get("terms")
+    if not isinstance(draft_terms, list):
+        raise HTTPException(status_code=409, detail="Glossary draft terms are invalid")
+    if len(terms) != len(draft_terms):
+        raise HTTPException(status_code=409, detail="Glossary terms no longer match the draft")
+
+    locked_terms: list[dict[str, Any]] = []
+    for index, (draft_term, submitted) in enumerate(zip(draft_terms, terms, strict=True)):
+        if not isinstance(draft_term, dict):
+            raise HTTPException(status_code=409, detail=f"Glossary draft term at index {index} is invalid")
+        if not isinstance(submitted, dict):
+            raise HTTPException(status_code=400, detail=f"Glossary term at index {index} must be an object")
+        term_id = str(draft_term.get("term_id", "")).strip()
+        submitted_term_id = str(submitted.get("term_id", "")).strip()
+        if not term_id or submitted_term_id != term_id:
+            raise HTTPException(status_code=409, detail=f"Glossary term at index {index} no longer matches the draft")
+        if bool(draft_term.get("protected", False)):
+            locked_term = dict(draft_term)
+        else:
+            original = str(submitted.get("original", "")).strip()
+            vietnamese = str(submitted.get("vietnamese", "")).strip()
+            category = str(submitted.get("category", "term")).strip() or "term"
+            notes = str(submitted.get("notes", "")).strip()
+            if not original or not vietnamese:
+                raise HTTPException(status_code=400, detail=f"Glossary term {term_id} requires original and vietnamese text")
+            confidence = submitted.get("confidence", draft_term.get("confidence", 1.0))
+            if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+                raise HTTPException(status_code=400, detail=f"Glossary term {term_id} confidence must be a number")
+            if not 0 <= float(confidence) <= 1:
+                raise HTTPException(status_code=400, detail=f"Glossary term {term_id} confidence must be between 0 and 1")
+            locked_term = {
+                **draft_term,
+                "original": original,
+                "vietnamese": vietnamese,
+                "category": category,
+                "confidence": float(confidence),
+                "notes": notes,
+            }
+        locked_term["locked"] = True
+        locked_terms.append(locked_term)
+
+    locked: dict[str, Any] = {
+        "schema_version": str(draft.get("schema_version") or "1.0"),
+        "status": "locked",
+        "terms": locked_terms,
+    }
+    for field in ("domain", "domain_profile", "review_reason"):
+        if field in draft:
+            locked[field] = draft[field]
     return locked
 
 

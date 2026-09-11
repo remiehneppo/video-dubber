@@ -59,8 +59,17 @@ class TerminalTTSReviewHandler:
         if not self.stdin.isatty():
             raise RuntimeError("manual TTS review requires an interactive terminal")
         self._print_report(request)
+        can_accept_overflow = "tts_duration_exceeds_max_speedup" in str(
+            request.failed_row.get("final_error", "")
+        )
+        can_accept_semantic = semantic_acceptance_attempt(request) is not None
         while True:
-            choice = self._prompt("[e]dit, [r]etry, [o]accept overflow, [d]estructive omit, [f]ail, [q]uit: ").strip().lower()
+            overflow_option = ", [o]accept overflow" if can_accept_overflow else ""
+            semantic_option = ", [a]accept ASR mismatch" if can_accept_semantic else ""
+            choice = self._prompt(
+                f"[e]dit, [r]etry{overflow_option}{semantic_option}, "
+                "[d]estructive omit, [f]ail, [q]uit: "
+            ).strip().lower()
             if choice == "e":
                 display_text = self._prompt_text(
                     "display_text",
@@ -74,7 +83,21 @@ class TerminalTTSReviewHandler:
             if choice == "r":
                 return TTSReviewDecision(action="retry")
             if choice == "o":
-                return TTSReviewDecision(action="accept_overflow")
+                if can_accept_overflow:
+                    return TTSReviewDecision(action="accept_overflow")
+                print(
+                    "accept overflow is only available for duration overflow failures.",
+                    file=self.stdout,
+                )
+                continue
+            if choice == "a":
+                if can_accept_semantic:
+                    return TTSReviewDecision(action="accept_semantic")
+                print(
+                    "accept semantic is only available for a semantic failure with an existing audio attempt.",
+                    file=self.stdout,
+                )
+                continue
             if choice == "d":
                 first = self._prompt(f"Type OMIT {request.cue_id}: ").strip()
                 second = self._prompt("Type YES DELETE SOURCE CONTENT: ").strip()
@@ -86,7 +109,11 @@ class TerminalTTSReviewHandler:
                 return TTSReviewDecision(action="fail")
             if choice == "q":
                 return TTSReviewDecision(action="quit")
-            print("Choose e, r, o, d, f, or q.", file=self.stdout)
+            print(
+                f"Choose e, r{', o' if can_accept_overflow else ''}"
+                f"{', a' if can_accept_semantic else ''}, d, f, or q.",
+                file=self.stdout,
+            )
 
     def _print_report(self, request: TTSReviewRequest) -> None:
         cue = request.cue
@@ -209,6 +236,42 @@ def _has_replacement_character(text: str) -> bool:
     return "�" in text
 
 
+def semantic_acceptance_attempt(request: TTSReviewRequest) -> dict[str, object] | None:
+    if "tts_semantic_quality_failed" not in str(request.failed_row.get("final_error", "")):
+        return None
+    attempts = _quality_attempts(request.failed_row)
+    for item in reversed(attempts):
+        if not isinstance(item, dict) or item.get("semantic_ok") is not False:
+            continue
+        audio_path = str(item.get("audio_path") or "")
+        try:
+            duration_ms = int(item.get("duration_ms", 0))
+        except (TypeError, ValueError):
+            continue
+        if (
+            not audio_path
+            or item.get("ok") is not True
+            or duration_ms <= 0
+            or not str(item.get("asr_transcript") or "")
+        ):
+            continue
+        try:
+            resolved_audio_path = request.paths.resolve_relative(audio_path)
+        except (TypeError, ValueError):
+            continue
+        if not resolved_audio_path.is_file():
+            continue
+        return {
+            **item,
+            "audio_path": audio_path,
+            "final_text": str(request.failed_row.get("final_text") or ""),
+            "quality_attempts": [
+                dict(attempt)
+                for attempt in attempts
+                if isinstance(attempt, dict)
+            ],
+        }
+    return None
 def _quality_attempts(failed: dict[str, object]) -> list[object]:
     attempts = failed.get("attempts")
     if isinstance(attempts, list):
@@ -256,18 +319,22 @@ def save_tts_interactive_override(
     display_text: str,
     spoken_text: str,
     cue_set_checksum: str | None = None,
+    accepted_attempt: dict[str, object] | None = None,
 ) -> None:
     overrides = load_tts_interactive_overrides(
         paths,
         expected_cue_set_checksum=cue_set_checksum,
     )
-    overrides[cue_id] = {
+    override: dict[str, object] = {
         "cue_id": cue_id,
         "action": action,
         "display_text": display_text,
         "spoken_text": spoken_text,
         "updated_at": utc_now_iso(),
     }
+    if accepted_attempt is not None:
+        override["accepted_attempt"] = accepted_attempt
+    overrides[cue_id] = override
     write_json_atomic(
         paths.artifact_path(OVERRIDES_FILENAME),
         {
@@ -297,7 +364,7 @@ def _manual_review_hint(final_error: str) -> str:
             "or explicitly accept overflow, retry, fail, or quit after the checkpoint is saved"
         )
     if "tts_semantic_quality_failed" in final_error:
-        return "ASR heard different content; choose edit to correct display_text/spoken_text, retry, fail, or quit"
+        return "ASR heard different content; listen to the attempt, then accept the ASR mismatch, edit, retry, fail, or quit"
     if "tts_rephrase_empty" in final_error:
         return "automatic shortening returned empty text; choose edit and provide a shorter spoken_text, retry, fail, or quit"
     if "tts_rephrase_exceeds_char_limit" in final_error:

@@ -1,28 +1,33 @@
 from __future__ import annotations
 
-import json
 from dataclasses import asdict, dataclass
 import re
 from typing import Any
 
+from dubber.llm.payloads import minified_json
+from dubber.llm.request_executor import LLMRequestExecutor
 
-_REPHRASE_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "additionalProperties": False,
-    "properties": {
-        "text": {"type": "string"},
-    },
-    "required": ["text"],
-}
+
+def _rephrase_response_schema(*, max_chars: int | None = None) -> dict[str, Any]:
+    text_schema: dict[str, Any] = {"type": "string", "minLength": 1}
+    if max_chars is not None:
+        text_schema["maxLength"] = max_chars
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {"text": text_schema},
+        "required": ["text"],
+    }
+
 
 _EQUIVALENCE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
         "equivalent": {"type": "boolean"},
-        "missing_facts": {"type": "array", "items": {"type": "string"}},
-        "changed_facts": {"type": "array", "items": {"type": "string"}},
-        "confidence": {"type": "number"},
+        "missing_facts": {"type": "array", "uniqueItems": True, "items": {"type": "string"}},
+        "changed_facts": {"type": "array", "uniqueItems": True, "items": {"type": "string"}},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
     },
     "required": ["equivalent", "missing_facts", "changed_facts", "confidence"],
 }
@@ -68,46 +73,49 @@ async def rephrase_tts_text(
     protected_spans: list[dict[str, object]] | None = None,
     max_chars: int | None = None,
     required_compression_ratio: float | None = None,
+    request_executor: LLMRequestExecutor | None = None,
 ) -> str:
     system_prompt = (
-        "You shorten Vietnamese dubbing text for TTS timing. Return raw JSON only. "
+        "You shorten Vietnamese dubbing text for TTS timing. "
         "Preserve the original meaning, technical terms, names, formulas, symbols, numbers, units, and domain terminology. "
         "Every protected span is binding: preserve its technical concept and use its spoken form; never use a forbidden rendering. "
         "Make the text shorter and easier to speak naturally in Vietnamese; remove redundancy, not information. "
         "Do not add new facts, commentary, greetings, markdown, or explanations. "
-        "Return one concise text value that can be spoken inside the target duration. "
-        "Never return an empty text value. "
-        "If no safe shorter wording exists, return the original text unchanged. "
-        "When max_chars is provided, the text must not exceed that hard character limit."
+        "If no safe shorter wording exists, use the original text unchanged."
     )
-    user_prompt = json.dumps(
+    user_prompt = minified_json(
         {
             "segment_id": segment_id,
             "target_duration_ms": target_duration_ms,
             "current_duration_ms": current_duration_ms,
             "max_chars": max_chars,
             "required_compression_ratio": required_compression_ratio,
-            "instruction": (
-                "Return a shorter natural Vietnamese sentence or phrase in the text field. "
-                "Keep the same language and preserve all essential technical meaning. "
-                "The text field must be non-empty. "
-                + (f"Hard limit: at most {max_chars} characters. " if max_chars is not None else "")
-            ),
+            "goal": "Shorten naturally while preserving all essential technical meaning.",
             "text": text,
             "protected_spans": protected_spans or [],
         },
-        ensure_ascii=False,
     )
-    if hasattr(llm_provider, "complete_structured_json"):
+    response_schema = _rephrase_response_schema(max_chars=max_chars)
+    if request_executor is not None:
+        result = await request_executor.execute(
+            "tts_rephrase",
+            system_prompt,
+            user_prompt,
+            response_schema,
+            response_name="tts_rephrase_output",
+            response_description="Shortened Vietnamese text for TTS timing.",
+            unit_ids=[segment_id],
+        )
+    elif hasattr(llm_provider, "complete_structured_json"):
         result = await llm_provider.complete_structured_json(
             system_prompt,
             user_prompt,
-            _REPHRASE_SCHEMA,
+            response_schema,
             response_name="tts_rephrase_output",
             response_description="Shortened Vietnamese text for TTS timing.",
         )
     elif hasattr(llm_provider, "complete_json"):
-        result = await llm_provider.complete_json(system_prompt, user_prompt, schema=_REPHRASE_SCHEMA)
+        result = await llm_provider.complete_json(system_prompt, user_prompt, schema=response_schema)
     else:
         raise AttributeError("LLM provider does not support structured JSON completion")
     rephrased = str(result.get("text", "")).strip()
@@ -122,19 +130,30 @@ async def judge_tts_equivalence(
     original_text: str,
     candidate_text: str,
     segment_id: str,
+    request_executor: LLMRequestExecutor | None = None,
 ) -> EquivalenceResult:
     system_prompt = (
         "Judge whether a shortened Vietnamese TTS candidate preserves every fact and relationship in the original. "
         "Be strict about negation, numbers, code, names, technical terms, conditions, and clause relationships. "
-        "Return raw JSON only. equivalent may be true only when nothing is missing or changed."
+        "equivalent may be true only when nothing is missing or changed."
     )
-    user_prompt = json.dumps({
+    user_prompt = minified_json({
         "segment_id": segment_id,
         "original_text": original_text,
         "candidate_text": candidate_text,
         "minimum_confidence": 0.90,
-    }, ensure_ascii=False)
-    if hasattr(llm_provider, "complete_structured_json"):
+    })
+    if request_executor is not None:
+        result = await request_executor.execute(
+            "tts_semantic_gate",
+            system_prompt,
+            user_prompt,
+            _EQUIVALENCE_SCHEMA,
+            response_name="tts_equivalence_output",
+            response_description="Semantic equivalence decision for a TTS rephrase.",
+            unit_ids=[segment_id],
+        )
+    elif hasattr(llm_provider, "complete_structured_json"):
         result = await llm_provider.complete_structured_json(
             system_prompt,
             user_prompt,
