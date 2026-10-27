@@ -232,6 +232,8 @@ async def produce_provider_tts_segment(
     allow_destructive_omit: bool = False,
     concurrency: ProviderConcurrency | None = None,
     llm_request_executor: LLMRequestExecutor | None = None,
+    require_rephrase_approval: bool = False,
+    check_pause=None,
 ) -> dict[str, Any]:
     segment_id = str(segment["segment_id"])
     raw_audio_path = paths.tts_dir / f"{segment_id}.raw.wav"
@@ -287,6 +289,8 @@ async def produce_provider_tts_segment(
         accepted = False
         attempt_budget = max(1, quality_retry_attempts) + max(1, semantic_retry_attempts) - 1
         for _ in range(attempt_budget):
+            if check_pause is not None:
+                check_pause()
             synthesis_attempts += 1
             attempt_path = paths.tts_dir / f"{segment_id}.attempt_{synthesis_attempts:03d}.wav"
             if concurrency is None:
@@ -499,6 +503,8 @@ async def produce_provider_tts_segment(
         )
         max_chars = max(1, ceil(len(current_text) * required_compression_ratio))
         while True:
+            if check_pause is not None:
+                check_pause()
             rephrase_count += 1
 
             async def rephrase() -> str:
@@ -591,6 +597,11 @@ async def produce_provider_tts_segment(
                 )
                 raise ValueError(error)
             if len(rephrased_text) <= max_chars:
+                if require_rephrase_approval:
+                    error = f"{segment_id}: tts_duration_exceeds_max_speedup suggestion_requires_approval"
+                    quality_attempts.append({"suggested_spoken_text": rephrased_text})
+                    _write_quality_trace(paths, segment_id, current_text, quality_attempts, status="failed", final_error=error)
+                    raise ValueError(error)
                 current_text = rephrased_text
                 break
             if rephrase_count >= rephrase_attempts:

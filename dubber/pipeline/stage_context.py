@@ -30,7 +30,15 @@ class StageContext:
     _init_lock: Lock = field(default_factory=Lock, init=False, repr=False)
 
     def artifact_json(self, filename: str) -> dict[str, Any]:
-        return read_json(self.paths.artifact_path(filename))
+        value = read_json(self.paths.artifact_path(filename))
+        if filename == "transcript.v1.json":
+            from dubber.pipeline.workflow import effective_transcript
+            return effective_transcript(self.paths.root, value)
+        return value
+
+    def check_pause(self):
+        from dubber.core.job_control import check_pause
+        check_pause(self.paths.root)
 
     def resolve_input(self) -> Path:
         return self.paths.resolve_relative(self.store.state.input_file)

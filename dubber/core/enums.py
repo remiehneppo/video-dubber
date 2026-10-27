@@ -4,6 +4,8 @@ from enum import Enum
 
 
 class JobStatus(str, Enum):
+    PAUSE_REQUESTED = "pause_requested"
+    PAUSED = "paused"
     PENDING = "pending"
     RUNNING = "running"
     WAITING_REVIEW = "waiting_review"

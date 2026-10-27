@@ -1,5 +1,32 @@
 # Video Dubber
 
+### Reviewed dubbing workflow
+
+New jobs created in Studio now stop at three human checkpoints:
+
+1. **Source review** after ASR: listen and correct transcript text before glossary extraction or translation. Raw recognition output and segment timings remain unchanged. Corrected wording uses segment timing; original word alignment is not fabricated for edited text.
+2. **Script review** after translation and any required QA review: approve subtitle text and spoken text before any TTS calls. Length estimates are informational and use the current voice's measured speech rate when available.
+3. **Audio review** after synthesis: listen to individual cues or the complete speech preview, fix problematic lines, and explicitly publish the video. Regeneration in this workflow never renders MP4 automatically.
+
+Editing spoken text invalidates that cue's speech; editing subtitle text reuses compatible speech. Both require script approval again. Automatic shortening produces a proposal for review instead of replacing approved text. Protected terms and mandatory semantic/audio checks still apply.
+
+**Pause safely** stops new work and retains completed checkpoints. In-flight provider operations or FFmpeg may finish before the pause takes effect. Resume reads existing checkpoints; browser reloads only reconnect and never start a replacement generation.
+
+Publishing creates an immutable revision containing video, mixed WAV, optional ASS and QA. Downloads use the last successfully published revision together, even while a newer draft is being edited or an export fails. Older jobs retain their existing behavior. CLI/batch defaults are unchanged; `dubber run --review-workflow ...` opts a CLI job into Studio's review checkpoints, and `dubber resume` respects them.
+
+Workflow endpoints, in addition to the existing editor and resume APIs:
+
+- `GET /api/jobs/{job_id}/workflow`
+- `GET/PUT /api/jobs/{job_id}/source-script`
+- `POST /api/jobs/{job_id}/workflow/approve/{source|script}` with the current workflow `revision`
+- `POST /api/jobs/{job_id}/workflow/pause`
+- `POST /api/jobs/{job_id}/workflow/publish` with the current audio-review `revision`
+- `GET /api/jobs/{job_id}/editor/preview`
+
+All content writes require the current revision and an idle job. Source updates contain `segments: [{segment_id, source_text}]`. Approvals, execution and publishing share a cross-process job lock with CLI execution. Revision conflicts or busy jobs return `409`.
+
+Workflow regression checks use mock providers with real FFmpeg. Run `pytest -q`; the optional Chromium flow check is `STUDIO_URL=http://127.0.0.1:8098 STUDIO_VIDEO=/path/to/disposable.mp4 node tests/ui/check_review_workflow.cjs` with Playwright available. It creates a new mock job in the chosen local workspace. It does not establish real-provider transcription or speech quality.
+
 CLI-first Vietnamese commentary dubbing pipeline for educational videos, lectures, podcasts, and explainer content.
 
 The current implementation is a modular monolith with file-based jobs, manifest-tracked artifacts, checkpoint/resume, a mock provider mode for local end-to-end runs, OpenAI-compatible provider adapters, and a FastAPI monitor.
@@ -336,6 +363,7 @@ API endpoints additionally include:
 - `GET /api/meta`
 - `GET /api/sources?root_id=0&path=<relative-directory>`
 - `POST /api/jobs/from-source`
+- `POST /api/jobs/from-url`
 - `POST /api/jobs`
 - `GET /api/batches`
 - `GET /api/batches/{batch_id}`
@@ -348,6 +376,69 @@ API endpoints additionally include:
 - `GET /api/jobs/{job_id}/qa`
 - `GET /api/jobs/{job_id}/output`
 - `WS /ws/jobs/{job_id}`
+
+### YouTube input
+
+In **Tạo job mới → Link YouTube**, paste a video URL (including `youtu.be`
+and Shorts), choose the existing pipeline options, and submit. Studio downloads
+one video on the server before starting the normal source/script/audio reviews.
+Jobs remain `pending` during download; download failures appear as `failed`
+with an error message. Temporary files are removed after success or failure.
+
+Install [yt-dlp](https://github.com/yt-dlp/yt-dlp#installation), FFmpeg and a
+supported JavaScript runtime on the server, with their executables in `PATH`.
+The downloader enables Node.js in addition to yt-dlp's default runtimes.
+For example, install/update yt-dlp with `pip install -U 'yt-dlp[default]'`.
+Only individual public YouTube videos are supported; playlists, channels and
+active/upcoming live streams are rejected. No browser cookies are loaded.
+The input size limit is shared with uploads (`VIDEO_DUBBER_MAX_UPLOAD_BYTES`);
+downloads time out after 60 minutes. Retrying a failed download requires a new job.
+
+`POST /api/jobs/from-url` accepts JSON such as:
+
+```json
+{"url":"https://www.youtube.com/watch?v=jNQXAC9IVRw","provider_mode":"mock","glossary_review":false}
+```
+
+The same `domain` and `domain_profile` options as file-based jobs are accepted.
+Mock mode still downloads the real video; it only mocks pipeline providers.
+
+### Studio editor
+
+The Studio uses a dark editing workspace with source/dubbed video switching,
+cue selection and a timeline. Source media supports byte-range seeking. Existing
+glossary, translation and TTS review actions remain available before completion.
+
+The timeline has zoom in/out (1–128×), horizontal scrolling and a fit-to-window
+button. When zoomed, the mouse wheel pans horizontally; trackpad and keyboard
+scrolling also work. At the timeline edges, the wheel scrolls the page normally.
+Zoom is retained while polling. Cues whose aligned audio overflows its
+window are highlighted in red in the timeline, cue list and active editor, with
+the overflow duration shown even when a draft or stale audio is present.
+Raw synthesis duration and estimated script length do not trigger this highlight.
+
+After a job completes, edit subtitle text and spoken text independently. **Lưu
+lời sửa** saves overrides to the job workspace; it does not change existing audio.
+**Tạo lại phần đã sửa** regenerates changed/selected cues, reuses compatible audio
+for the remaining cues, and remixes the video once. The previous completed video
+remains available until the new render is published. A TTS failure can still pause
+for manual review. Unsaved browser drafts survive cue switches within that tab;
+save them before closing the page.
+
+The editor also provides QA summaries, cue warning filters and downloads for
+the existing final WAV and ASS sidecar (when subtitles were enabled). It does
+not create a new subtitle/audio format or install another model engine.
+
+Additional endpoints:
+
+- `GET /api/jobs/{job_id}/editor`
+- `PUT /api/jobs/{job_id}/editor` — revision-checked cue edits
+- `POST /api/jobs/{job_id}/editor/regenerate` — selected or changed cues
+- `GET|HEAD /api/jobs/{job_id}/source`
+- `GET /api/jobs/{job_id}/editor/audio/{cue_id}`
+- `GET /api/jobs/{job_id}/download/{audio|subtitles}`
+
+The editor takes interaction cues from [VoiceStudio's dubbing workspace](https://github.com/debpalash/VoiceStudio/blob/main/docs/electron-dubbing.md), while retaining this project's provider, glossary and checkpoint contracts.
 
 ## Test
 

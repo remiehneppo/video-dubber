@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import uuid
+from tempfile import TemporaryDirectory
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,9 +13,14 @@ from typing import Any, Literal
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from web.studio import media_response, register_studio_routes
+from web.video_download import download_youtube, normalize_youtube_url
 
 from dubber.core.config import load_config
+from dubber.core.job_control import JobBusy, job_lock
+from dubber.pipeline import workflow
+from web.studio import _write_lock
 from dubber.core.enums import JobStatus, StageName, StageStatus
 from dubber.core.io import read_json, write_json_atomic
 from dubber.core.paths import WorkspacePaths
@@ -57,6 +64,21 @@ class SourceJobRequest(BaseModel):
     domain: str | None = Field(default=None, max_length=100)
     domain_profile: str | None = Field(default=None, max_length=200)
     glossary_review: bool = False
+
+
+class URLJobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = Field(min_length=1, max_length=4096)
+    provider_mode: Literal["mock", "openai_compatible"] = "mock"
+    domain: str | None = Field(default=None, max_length=100)
+    domain_profile: str | None = Field(default=None, max_length=200)
+    glossary_review: bool = False
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        return normalize_youtube_url(value)
 
 
 def create_app(
@@ -173,6 +195,21 @@ def create_app(
             },
         )
 
+    @app.post("/api/jobs/from-url", status_code=202)
+    def create_job_from_url(payload: URLJobRequest, background_tasks: BackgroundTasks) -> JSONResponse:
+        _preflight_provider(payload.provider_mode, selected_config_path)
+        if shutil.which("yt-dlp") is None:
+            raise HTTPException(503, "Chưa cài yt-dlp trên máy chủ")
+        job_id = f"job_{uuid.uuid4().hex[:12]}"
+        filename = f"youtube_{payload.url.rsplit('=', 1)[1]}.mp4"
+        _create_pending_job(workspace, job_id, filename)
+        background_tasks.add_task(
+            _run_url_job, workspace, payload, job_id, selected_config_path, _max_upload_bytes(),
+        )
+        return JSONResponse(status_code=202, content={
+            "job_id": job_id, "status": "queued", "filename": filename, "source": "youtube",
+        })
+
     @app.get("/api/jobs")
     def list_jobs() -> dict[str, list[dict[str, Any]]]:
         jobs: list[dict[str, Any]] = []
@@ -180,6 +217,8 @@ def create_app(
             state_paths = list(workspace.glob("*/job_state.json")) + list(workspace.glob("batch_*/jobs/*/job_state.json"))
             for state_path in sorted(state_paths):
                 state = read_json(state_path)
+                if state.get("status") == "running" and (state_path.parent / ".pause-requested").exists():
+                    state["status"] = JobStatus.PAUSE_REQUESTED.value
                 job_dir = state_path.parent
                 stages = state.get("stages", {})
                 completed_stages = sum(
@@ -196,7 +235,7 @@ def create_app(
                     "progress": round((completed_stages / total_stages) * 100),
                     "completed_stages": completed_stages,
                     "total_stages": total_stages,
-                    "has_output": bool(list((job_dir / "output").glob("*_vi.mp4"))),
+                    "has_output": bool(workflow.published_file(job_dir, "video")) or bool(list((job_dir / "output").glob("*_vi.mp4"))),
                     "needs_review": state.get("status") == "waiting_review",
                     "review_kind": _job_review_kind(job_dir, state),
                     "interrupted_recoverable": _is_interrupted_running_job(state, app_started_at),
@@ -321,45 +360,46 @@ def create_app(
 
     @app.post("/api/jobs/{job_id}/recover-interrupted")
     def recover_interrupted_job(job_id: str) -> dict[str, Any]:
-        job_dir = _job_dir(workspace, job_id)
-        _ensure_job_exists(job_dir)
-        state = read_json(job_dir / "job_state.json")
-        if state.get("status") != JobStatus.RUNNING.value:
-            raise HTTPException(status_code=409, detail="Job is not running")
-        if not _is_interrupted_running_job(state, app_started_at):
-            raise HTTPException(status_code=409, detail="Job was updated recently and may still be running")
-        store = CheckpointStore.load(job_dir / "job_state.json")
-        stage = next(
-            (
-                candidate
-                for candidate in StageName
-                if store.state.stages[candidate].status != StageStatus.COMPLETED
-            ),
-            store.state.current_stage,
-        )
-        progress = store.state.stages[stage]
-        error = (
-            f"Interrupted during {stage.value} after the Web UI process stopped; "
-            "resume from the existing checkpoint."
-        )
-        store.mark_stage(
-            stage,
-            StageStatus.FAILED,
-            artifact=progress.artifact,
-            done=progress.done,
-            total=progress.total,
-            error=error,
-        )
-        store.mark_job(JobStatus.FAILED, error=error)
-        store.save()
-        recovered = _read_job_state(workspace, job_id, app_started_at=app_started_at)
-        return {
-            "job_id": job_id,
-            "status": recovered["status"],
-            "current_stage": recovered["current_stage"],
-            "checkpoint_preserved": True,
-            "job": recovered,
-        }
+        with _write_lock(_paths_for_job_dir(_job_dir(workspace, job_id))):
+            job_dir = _job_dir(workspace, job_id)
+            _ensure_job_exists(job_dir)
+            state = read_json(job_dir / "job_state.json")
+            if state.get("status") != JobStatus.RUNNING.value:
+                raise HTTPException(status_code=409, detail="Job is not running")
+            if not _is_interrupted_running_job(state, app_started_at):
+                raise HTTPException(status_code=409, detail="Job was updated recently and may still be running")
+            store = CheckpointStore.load(job_dir / "job_state.json")
+            stage = next(
+                (
+                    candidate
+                    for candidate in StageName
+                    if store.state.stages[candidate].status != StageStatus.COMPLETED
+                ),
+                store.state.current_stage,
+            )
+            progress = store.state.stages[stage]
+            error = (
+                f"Interrupted during {stage.value} after the Web UI process stopped; "
+                "resume from the existing checkpoint."
+            )
+            store.mark_stage(
+                stage,
+                StageStatus.FAILED,
+                artifact=progress.artifact,
+                done=progress.done,
+                total=progress.total,
+                error=error,
+            )
+            store.mark_job(JobStatus.FAILED, error=error)
+            store.save()
+            recovered = _read_job_state(workspace, job_id, app_started_at=app_started_at)
+            return {
+                "job_id": job_id,
+                "status": recovered["status"],
+                "current_stage": recovered["current_stage"],
+                "checkpoint_preserved": True,
+                "job": recovered,
+            }
 
     @app.post("/api/jobs/{job_id}/resume", status_code=202)
     def resume_job(
@@ -368,10 +408,18 @@ def create_app(
         from_stage: StageName | None = None,
         no_cache: bool = False,
     ) -> JSONResponse:
-        state = _read_job_state(workspace, job_id)
-        if state.get("status") == "running":
-            raise HTTPException(status_code=409, detail="Job is already running")
-        background_tasks.add_task(_resume_job, workspace, job_id, from_stage, no_cache)
+        job_dir = _job_dir(workspace, job_id)
+        with _write_lock(_paths_for_job_dir(job_dir)):
+            state = _read_job_state(workspace, job_id)
+            if state.get("status") in {"running", "pending", "pause_requested"}:
+                raise HTTPException(status_code=409, detail="Job is already running")
+            phase = workflow.phase(job_dir)
+            if state.get("status") == "waiting_review" and phase and not workflow.approved(job_dir, phase):
+                raise HTTPException(409, "Approve the active workflow review first")
+            store = CheckpointStore.load(job_dir / "job_state.json")
+            store.mark_job(JobStatus.RUNNING)
+            store.save()
+            background_tasks.add_task(_resume_job, workspace, job_id, from_stage, no_cache)
         return JSONResponse(
             status_code=202,
             content={
@@ -386,19 +434,21 @@ def create_app(
     def get_job_qa(job_id: str) -> dict[str, Any]:
         job_dir = _job_dir(workspace, job_id)
         _ensure_job_exists(job_dir)
-        qa_files = sorted((job_dir / "output").glob("*.qa.json"))
+        published = workflow.published_file(job_dir, "qa")
+        qa_files = [published] if published else sorted((job_dir / "output").glob("*.qa.json"))
         if not qa_files:
             raise HTTPException(status_code=404, detail="QA report not found")
         return read_json(qa_files[0])
 
-    @app.get("/api/jobs/{job_id}/output")
-    def get_job_output(job_id: str) -> FileResponse:
+    @app.api_route("/api/jobs/{job_id}/output", methods=["GET", "HEAD"])
+    def get_job_output(job_id: str, request: Request):
         job_dir = _job_dir(workspace, job_id)
         _ensure_job_exists(job_dir)
-        output_files = sorted((job_dir / "output").glob("*_vi.mp4"))
+        published = workflow.published_file(job_dir, "video")
+        output_files = [published] if published else sorted((job_dir / "output").glob("*_vi.mp4"))
         if not output_files:
             raise HTTPException(status_code=404, detail="Output video not found")
-        return FileResponse(output_files[0], media_type="video/mp4", filename=output_files[0].name)
+        return media_response(request, output_files[0], "video/mp4")
 
     @app.get("/api/jobs/{job_id}/review")
     def get_job_review(job_id: str) -> dict[str, Any]:
@@ -449,33 +499,35 @@ def create_app(
 
     @app.put("/api/jobs/{job_id}/glossary-review")
     def lock_glossary_review(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        job_dir = _job_dir(workspace, job_id)
-        _ensure_job_exists(job_dir)
-        draft_path = job_dir / "artifacts" / "glossary.draft.json"
-        if not draft_path.exists():
-            raise HTTPException(status_code=404, detail="Glossary draft not found")
-        draft = read_json(draft_path)
-        if not isinstance(draft, dict):
-            raise HTTPException(status_code=409, detail="Glossary draft is invalid")
-        locked = _glossary_locked_payload(payload, draft=draft)
-        locked_path = job_dir / "artifacts" / "glossary.locked.json"
-        write_json_atomic(locked_path, locked)
-        return {"job_id": job_id, "status": "locked", "locked": locked}
+        with _write_lock(_paths_for_job_dir(_job_dir(workspace, job_id))):
+            job_dir = _job_dir(workspace, job_id)
+            _ensure_job_exists(job_dir)
+            draft_path = job_dir / "artifacts" / "glossary.draft.json"
+            if not draft_path.exists():
+                raise HTTPException(status_code=404, detail="Glossary draft not found")
+            draft = read_json(draft_path)
+            if not isinstance(draft, dict):
+                raise HTTPException(status_code=409, detail="Glossary draft is invalid")
+            locked = _glossary_locked_payload(payload, draft=draft)
+            locked_path = job_dir / "artifacts" / "glossary.locked.json"
+            write_json_atomic(locked_path, locked)
+            return {"job_id": job_id, "status": "locked", "locked": locked}
 
     @app.put("/api/jobs/{job_id}/review")
     def lock_job_review(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        job_dir = _job_dir(workspace, job_id)
-        _ensure_job_exists(job_dir)
-        required_path = job_dir / "artifacts" / "review.required.json"
-        required = read_json(required_path) if required_path.exists() else {}
-        locked = _review_locked_payload(payload, required=required if isinstance(required, dict) else {})
-        locked_path = job_dir / "artifacts" / "review.locked.json"
-        write_json_atomic(locked_path, locked)
-        return {
-            "job_id": job_id,
-            "status": "locked",
-            "locked": locked,
-        }
+        with _write_lock(_paths_for_job_dir(_job_dir(workspace, job_id))):
+            job_dir = _job_dir(workspace, job_id)
+            _ensure_job_exists(job_dir)
+            required_path = job_dir / "artifacts" / "review.required.json"
+            required = read_json(required_path) if required_path.exists() else {}
+            locked = _review_locked_payload(payload, required=required if isinstance(required, dict) else {})
+            locked_path = job_dir / "artifacts" / "review.locked.json"
+            write_json_atomic(locked_path, locked)
+            return {
+                "job_id": job_id,
+                "status": "locked",
+                "locked": locked,
+            }
 
     @app.get("/api/jobs/{job_id}/tts-review")
     def get_tts_review(job_id: str) -> dict[str, object]:
@@ -494,35 +546,36 @@ def create_app(
         payload: TTSReviewDecisionRequest,
         background_tasks: BackgroundTasks,
     ) -> JSONResponse:
-        job_dir = _job_dir(workspace, job_id)
-        _ensure_job_exists(job_dir)
-        try:
-            artifact, should_resume, newly_decided = decide_tts_review(
-                _paths_for_job_dir(job_dir),
-                review_id=payload.review_id,
-                cue_id=payload.cue_id,
-                action=payload.action,
-                display_text=payload.display_text,
-                spoken_text=payload.spoken_text,
-                attempt_id=payload.attempt_id,
+        with _write_lock(_paths_for_job_dir(_job_dir(workspace, job_id))):
+            job_dir = _job_dir(workspace, job_id)
+            _ensure_job_exists(job_dir)
+            try:
+                artifact, should_resume, newly_decided = decide_tts_review(
+                    _paths_for_job_dir(job_dir),
+                    review_id=payload.review_id,
+                    cue_id=payload.cue_id,
+                    action=payload.action,
+                    display_text=payload.display_text,
+                    spoken_text=payload.spoken_text,
+                    attempt_id=payload.attempt_id,
+                )
+            except TTSReviewConflict as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except (FileNotFoundError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if should_resume and newly_decided:
+                background_tasks.add_task(_resume_job, workspace, job_id, None, False)
+            return JSONResponse(
+                status_code=202 if should_resume and newly_decided else 200,
+                content={
+                    "job_id": job_id,
+                    "review_id": artifact["review_id"],
+                    "review_status": artifact["status"],
+                    "resume_queued": bool(should_resume and newly_decided),
+                    "idempotent": not newly_decided,
+                    "review": artifact,
+                },
             )
-        except TTSReviewConflict as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except (FileNotFoundError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if should_resume and newly_decided:
-            background_tasks.add_task(_resume_job, workspace, job_id, None, False)
-        return JSONResponse(
-            status_code=202 if should_resume and newly_decided else 200,
-            content={
-                "job_id": job_id,
-                "review_id": artifact["review_id"],
-                "review_status": artifact["status"],
-                "resume_queued": bool(should_resume and newly_decided),
-                "idempotent": not newly_decided,
-                "review": artifact,
-            },
-        )
 
     @app.get("/api/jobs/{job_id}/tts-review/audio/{cue_id}/{attempt_id}")
     def get_tts_review_audio(job_id: str, cue_id: str, attempt_id: str) -> FileResponse:
@@ -538,25 +591,27 @@ def create_app(
 
     @app.post("/api/jobs/{job_id}/tts-review/recover")
     def recover_tts_review_api(job_id: str) -> dict[str, object]:
-        job_dir = _job_dir(workspace, job_id)
-        _ensure_job_exists(job_dir)
-        paths = _paths_for_job_dir(job_dir)
-        try:
-            artifact = recover_tts_review(paths)
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        store = CheckpointStore.load(paths.job_state_file)
-        progress = store.state.stages[StageName.TTS]
-        store.mark_stage(
-            StageName.TTS,
-            StageStatus.WAITING_REVIEW,
-            done=progress.done,
-            total=progress.total,
-        )
-        store.mark_job(JobStatus.WAITING_REVIEW)
-        store.save()
-        return {"job_id": job_id, "review": artifact, "provider_calls": 0}
+        with _write_lock(_paths_for_job_dir(_job_dir(workspace, job_id))):
+            job_dir = _job_dir(workspace, job_id)
+            _ensure_job_exists(job_dir)
+            paths = _paths_for_job_dir(job_dir)
+            try:
+                artifact = recover_tts_review(paths)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            store = CheckpointStore.load(paths.job_state_file)
+            progress = store.state.stages[StageName.TTS]
+            store.mark_stage(
+                StageName.TTS,
+                StageStatus.WAITING_REVIEW,
+                done=progress.done,
+                total=progress.total,
+            )
+            store.mark_job(JobStatus.WAITING_REVIEW)
+            store.save()
+            return {"job_id": job_id, "review": artifact, "provider_calls": 0}
 
+    register_studio_routes(app, workspace, _job_dir, _web_job_manager)
     return app
 
 
@@ -564,6 +619,30 @@ def _web_job_manager() -> JobManager:
     manager = JobManager()
     manager.tts_review_handler = PersistentTTSReviewHandler()
     return manager
+
+
+def _run_url_job(
+    workspace: Path,
+    payload: URLJobRequest,
+    job_id: str,
+    config_path: Path | None,
+    max_bytes: int,
+) -> None:
+    filename = f"youtube_{payload.url.rsplit('=', 1)[1]}.mp4"
+    try:
+        download_dir = workspace / "_downloads"
+        download_dir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=f"{job_id}_", dir=download_dir) as temporary:
+            with job_lock(workspace / job_id):
+                input_path = download_youtube(payload.url, Path(temporary), max_bytes)
+            _run_source_job(
+                workspace, input_path, job_id, payload.provider_mode, payload.domain,
+                payload.domain_profile, payload.glossary_review, config_path,
+            )
+    except JobBusy:
+        return
+    except Exception as exc:
+        _mark_job_failed(workspace, job_id, filename, exc)
 
 
 def _run_source_job(
@@ -586,7 +665,10 @@ def _run_source_job(
             provider_mode=provider_mode,
             glossary_review=glossary_review,
             job_id=job_id,
+            review_workflow=True,
         ))
+    except JobBusy:
+        return
     except Exception as exc:
         _mark_job_failed(workspace, job_id, input_path.name, exc)
 
@@ -612,7 +694,10 @@ def _run_uploaded_job(
                 provider_mode=provider_mode,
                 glossary_review=glossary_review,
                 job_id=job_id,
+                review_workflow=True,
             ))
+        except JobBusy:
+            return
         except Exception as exc:
             _mark_job_failed(workspace, job_id, upload_path.name, exc)
     finally:
@@ -656,6 +741,8 @@ def _resume_job(workspace: Path, job_id: str, from_stage: StageName | None, no_c
         _web_job_manager().resume(
             workspace, job_id, from_stage=from_stage, no_cache=no_cache
         )
+    except JobBusy:
+        return
     except Exception as exc:
         state_path = workspace / job_id / "job_state.json"
         input_name = "input/video.mp4"
@@ -765,6 +852,10 @@ def _paths_for_job_dir(job_dir: Path) -> WorkspacePaths:
 
 
 def _job_review_kind(job_dir: Path, state: dict[str, Any]) -> str | None:
+    if state.get("status") == "waiting_review" and workflow.phase(job_dir) in {"source", "script", "audio"}:
+        current = workflow.phase(job_dir)
+        if current == "source" or (current == "script" and state.get("stages", {}).get("translation", {}).get("status") == "completed" and state.get("stages", {}).get("tts", {}).get("status") != "waiting_review") or (current == "audio" and state.get("stages", {}).get("tts", {}).get("status") == "completed"):
+            return current
     tts_path = job_dir / "artifacts" / "tts_review.required.json"
     if tts_path.exists():
         try:
@@ -812,6 +903,10 @@ def _read_job_state(
         if app_started_at is not None
         else False
     )
+    state["has_output"] = bool(workflow.published_file(job_dir, "video")) or bool(list((job_dir / "output").glob("*_vi.mp4")))
+    state["review_kind"] = _job_review_kind(job_dir, state)
+    if state.get("status") == "running" and (job_dir / ".pause-requested").exists():
+        state["status"] = JobStatus.PAUSE_REQUESTED.value
     return state
 
 

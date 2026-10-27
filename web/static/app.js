@@ -7,7 +7,7 @@ const state = {
 const STAGES = {job_init: "Khởi tạo", audio_extract: "Tách âm thanh", vad: "Phát hiện giọng nói", asr: "Nhận dạng", glossary: "Thuật ngữ", translation: "Dịch", tts: "Tạo giọng", mixing: "Phối âm"};
 Object.assign(state, {route: "", epoch: 0, dirty: false, busy: false, queued: new Map(), reviewJob: null, reviewBaseline: null, cueDrafts: new Map()});
 const labels = {
-  pending: "Đang chờ", running: "Đang chạy", waiting_review: "Cần duyệt",
+  paused: "Đã tạm dừng", pause_requested: "Đang tạm dừng", pending: "Đang chờ", running: "Đang chạy", waiting_review: "Cần duyệt",
   completed: "Hoàn tất", failed: "Thất bại", partial_failed: "Lỗi một phần", interrupted: "Bị gián đoạn"
 };
 const titles = { jobs: "Công việc", "new-job": "Tạo job mới", review: "Cần duyệt", batches: "Batch" };
@@ -18,7 +18,7 @@ document.addEventListener("DOMContentLoaded", () => {
   bindUpload();
   document.getElementById("review-job-select").addEventListener("change", (event) => openJob(event.target.value, true));
   window.addEventListener("hashchange", route);
-  window.addEventListener("beforeunload", (event) => { if (state.dirty || state.busy) { event.preventDefault(); event.returnValue = ""; } });
+  window.addEventListener("beforeunload", (event) => { if (hasUnsavedChanges() || state.busy) { event.preventDefault(); event.returnValue = ""; } });
   document.getElementById("review-content").addEventListener("input", (event) => {
     if (event.target.matches("[data-field]")) state.dirty = true;
   });
@@ -40,17 +40,18 @@ function showView(view) {
   document.body.classList.remove("menu-open");
 }
 function switchView(view) { navigate(`#${view}`); }
+function hasUnsavedChanges() { return (typeof ReviewWorkflow !== "undefined" && ReviewWorkflow.dirty()) || state.dirty || (typeof Studio !== "undefined" && Studio.dirty()); }
 function navigate(hash) {
   if (location.hash === hash) return;
   if (state.busy) return toast("Đang lưu thao tác, vui lòng chờ.", true);
-  if (state.dirty && !window.confirm("Nội dung chưa lưu. Rời vùng chỉnh sửa và bỏ thay đổi?")) return;
+  if (hasUnsavedChanges() && !window.confirm("Có nội dung chưa lưu. Rời vùng chỉnh sửa?")) return;
   state.dirty = false;
   location.hash = hash;
 }
 async function route() {
   if (location.hash === "#main") { document.getElementById("main").focus(); return; }
   const hash = location.hash || "#jobs";
-  if (hash !== state.route && (state.busy || (state.dirty && !window.confirm("Nội dung chưa lưu. Bỏ thay đổi và rời trang?")))) {
+  if (hash !== state.route && (state.busy || (hasUnsavedChanges() && !window.confirm("Có nội dung chưa lưu. Rời trang?")))) {
     history.replaceState(null, "", state.route || "#jobs"); return;
   }
   state.route = hash; state.epoch++; state.dirty = false; state.reviewJob = null; state.cueDrafts.clear();
@@ -125,6 +126,9 @@ function setSourceMode(mode) {
   });
   document.getElementById("host-source-panel").hidden = mode !== "host";
   document.getElementById("upload-zone").hidden = mode !== "upload";
+  document.getElementById("url-source-panel").hidden = mode !== "url";
+  document.getElementById("video-url").disabled = mode !== "url";
+  document.getElementById("video-url").required = mode === "url";
 }
 
 function configureSources() {
@@ -183,6 +187,10 @@ async function browseSource(path) {
 async function submitJob(event) {
   event.preventDefault();
   const file = document.getElementById("video-file").files[0];
+  const videoUrl = document.getElementById("video-url").value.trim();
+  if (state.sourceMode === "url" && !videoUrl) {
+    return toast("Hãy nhập link video YouTube.", true);
+  }
   if (state.sourceMode === "host" && !state.selectedSource) {
     return toast("Hãy chọn một video trong thư mục trên máy chủ.", true);
   }
@@ -201,10 +209,19 @@ async function submitJob(event) {
   button.disabled = true;
   status.textContent = state.sourceMode === "host"
     ? "Đang tạo job từ video trên host..."
-    : `Đang tải ${formatBytes(file.size)}...`;
+    : state.sourceMode === "url" ? "Đang tạo job từ link YouTube..." : `Đang tải ${formatBytes(file.size)}...`;
   try {
     let result;
-    if (state.sourceMode === "host") {
+    if (state.sourceMode === "url") {
+      result = await api("/api/jobs/from-url", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          url: videoUrl, provider_mode: providerMode, domain: domain || null,
+          domain_profile: profile || null, glossary_review: glossaryReview,
+        }),
+      });
+    } else if (state.sourceMode === "host") {
       result = await api("/api/jobs/from-source", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -243,7 +260,9 @@ async function submitJob(event) {
     await refreshAll();
     openJob(result.job_id);
   } catch (error) {
-    toast(error.message, true);
+    toast(state.sourceMode === "url" && error.status === 422
+      ? "Hãy nhập link một video YouTube hợp lệ, không phải playlist hoặc kênh."
+      : error.message, true);
   } finally {
     state.creating = false;
     button.disabled = false;
@@ -287,7 +306,7 @@ async function refreshAll() {
 function renderStats() {
   const count = (status) => state.jobs.filter((job) => job.status === status).length;
   document.getElementById("stat-total").textContent = state.jobs.length;
-  document.getElementById("stat-running").textContent = count("running") + count("pending");
+  document.getElementById("stat-running").textContent = count("running") + count("pending") + count("pause_requested");
   document.getElementById("stat-review").textContent = count("waiting_review");
   document.getElementById("stat-completed").textContent = count("completed");
   document.getElementById("nav-job-count").textContent = state.jobs.length;
@@ -327,7 +346,7 @@ async function loadJob(jobId, review = false, polling = false) {
   const container = document.getElementById("job-detail");
   if (!polling || container.dataset.job !== jobId) {
     container.dataset.job = jobId;
-    container.innerHTML = `<div id="job-heading"></div><div class="job-layout"><aside class="panel job-progress"><h3>Tiến trình xử lý</h3><p id="step-count"></p><div id="stage-list"></div></aside><div class="job-workspace"><div id="job-action" class="panel"></div><div id="job-output" class="panel"></div></div></div>`;
+    container.innerHTML = `<div id="job-heading"></div><div class="job-layout"><aside class="panel job-progress"><h3>Tiến trình xử lý</h3><p id="step-count"></p><details><summary>Xem từng bước xử lý</summary><div id="stage-list"></div></details></aside><div class="job-workspace"><div id="job-action" class="panel"></div><div id="job-output" class="panel"></div></div></div>`;
   }
   const completed = Object.keys(STAGES).filter(name => job.stages?.[name]?.status === "completed").length;
   document.getElementById("job-heading").innerHTML = `<div class="detail-head"><p class="eyebrow">Công việc</p><h2>${escapeHtml(job.video_name || jobId)}</h2><p class="detail-job-id">${escapeHtml(jobId)}</p><span class="badge ${safeClass(job.interrupted_recoverable ? "failed" : job.status)}">${labels[job.interrupted_recoverable ? "interrupted" : job.status] || escapeHtml(job.status)}</span></div>`;
@@ -337,7 +356,7 @@ async function loadJob(jobId, review = false, polling = false) {
     return `<div class="stage-row"><span class="stage-mark ${safeClass(stage.status)}">${stage.status === "completed" ? "✓" : index + 1}</span><strong>${label}${Number.isInteger(stage.total) && stage.total > 0 ? `<small>${stage.done || 0}/${stage.total}</small>` : ""}</strong><span class="badge ${safeClass(stage.status)}">${labels[stage.status] || "Đang chờ"}</span></div>`;
   }).join("");
   const queued = state.queued.has(jobId);
-  const active = queued || (!job.interrupted_recoverable && ["running", "pending"].includes(job.status));
+  const active = queued || (!job.interrupted_recoverable && ["running", "pending", "pause_requested"].includes(job.status));
   const signature = JSON.stringify([job.status, job.interrupted_recoverable, job.tts_review_recoverable, job.last_error, queued, review]);
   const action = document.getElementById("job-action");
   if (action.dataset.signature !== signature) {
@@ -353,13 +372,17 @@ async function loadJob(jobId, review = false, polling = false) {
     bindResume(job);
   }
   const output = document.getElementById("job-output");
-  if (output.dataset.available !== String(Boolean(job.has_output))) {
-    output.dataset.available = String(Boolean(job.has_output));
-    output.innerHTML = job.has_output ? `<h3>Kết quả</h3><video controls preload="metadata" aria-label="Video đã lồng tiếng" src="/api/jobs/${encodeURIComponent(jobId)}/output"></video><a class="button primary" href="/api/jobs/${encodeURIComponent(jobId)}/output" download>Tải video</a><div id="job-qa"></div>` : '<h3>Kết quả</h3><p>Chưa có video đầu ra. Kết quả xuất hiện khi phối âm hoàn tất.</p>';
+  const outputSignature = `${Boolean(job.has_output)}:${job.updated_at}`;
+  if (output.dataset.available !== outputSignature) {
+    output.dataset.available = outputSignature;
+    output.innerHTML = job.has_output ? `<h3>Kết quả</h3><p>Chọn “Bản lồng tiếng hiện tại” trong trình biên tập để xem và so sánh với nguồn.</p><div class="output-downloads"><a class="button primary" href="/api/jobs/${encodeURIComponent(jobId)}/output" download>Tải video</a><span id="studio-downloads"></span></div><div id="job-qa"></div>` : '<h3>Kết quả</h3><p>Chưa có video đầu ra. Kết quả xuất hiện khi phối âm hoàn tất.</p>';
     if (job.has_output) api(`/api/jobs/${encodeURIComponent(jobId)}/qa`).then(qa => {
-      if (epoch === state.epoch && document.getElementById("job-qa")) document.getElementById("job-qa").innerHTML = `<details><summary>Thông tin QA</summary><pre>${escapeHtml(JSON.stringify(qa, null, 2))}</pre></details>`;
+      if (epoch === state.epoch && document.getElementById("job-qa")) document.getElementById("job-qa").innerHTML = `<div class="qa-summary"><div><strong>${Number(qa.cues_total || 0)}</strong><span>Câu đã tạo giọng</span></div><div><strong>${Number(qa.tts_overflow_segments || 0)}</strong><span>Câu vượt thời lượng</span></div><div><strong>${Number(qa.max_overflow_ms || 0)} ms</strong><span>Vượt nhiều nhất</span></div></div><button class="button" id="qa-find-cues">Xem câu có cảnh báo</button><details><summary>Chi tiết kiểm tra</summary><pre>${escapeHtml(JSON.stringify(qa, null, 2))}</pre></details>`;
+      document.getElementById("qa-find-cues")?.addEventListener("click", () => { const filter = document.getElementById("studio-filter"); if (filter) { filter.value = "warning"; filter.dispatchEvent(new Event("change")); document.getElementById("studio-cues").scrollIntoView({behavior:"smooth",block:"center"}); } });
     }).catch(error => { if (error.status !== 404 && epoch === state.epoch) toast("Chưa tải được QA: " + error.message, true); });
   }
+  await Studio.mount(job, polling);
+  await ReviewWorkflow.mount(job);
   if (review && !active && state.reviewJob !== jobId) await loadReview(jobId);
 }
 function resumeControls(job) {
@@ -428,7 +451,9 @@ async function loadReview(jobId) {
     return renderTTSRecovery(jobId);
   }
   try {
-    if (job?.review_kind === "tts") {
+    if (["source", "script", "audio"].includes(job?.review_kind)) {
+      container.innerHTML = "<p>Duyệt nội dung trong vùng workflow phía trên.</p>";
+    } else if (job?.review_kind === "tts") {
       const loaded = await api(`/api/jobs/${encodeURIComponent(jobId)}/tts-review`);
       if (epoch !== state.epoch) return;
       state.review = loaded;
@@ -493,7 +518,7 @@ function renderQualityAttempts(cue) {
       ${provider}
     </article>`;
   }).join("");
-  return `<details class="quality-history" open><summary>Quality attempts (${qualityAttempts.length})</summary><div class="quality-attempt-list">${rows}</div></details>`;
+  return `<details class="quality-history"><summary>Chi tiết ${qualityAttempts.length} lần tạo giọng</summary><div class="quality-attempt-list">${rows}</div></details>`;
 }
 
 
@@ -532,6 +557,7 @@ function renderTTSReview(jobId) {
           <div class="review-field"><label>Phụ đề hiển thị</label><textarea data-field="display_text" aria-label="Phụ đề hiển thị ${escapeHtml(cue.cue_id)}" ${resolved ? "disabled" : ""}>${escapeHtml(state.cueDrafts.get(cue.cue_id)?.display_text ?? cue.decision?.display_text ?? cue.display_text ?? "")}</textarea></div>
           <div class="review-field"><label>Nội dung phát âm</label><textarea data-field="spoken_text" aria-label="Nội dung phát âm ${escapeHtml(cue.cue_id)}" ${resolved ? "disabled" : ""}>${escapeHtml(state.cueDrafts.get(cue.cue_id)?.spoken_text ?? cue.decision?.spoken_text ?? cue.spoken_text ?? "")}</textarea></div>
         </div>
+        ${(cue.quality_attempts || []).filter(a => a.suggested_spoken_text).map(a => `<div class="notice"><b>Đề xuất lời ngắn hơn — chưa áp dụng:</b><p>${escapeHtml(a.suggested_spoken_text)}</p><p>Sao chép vào nội dung phát âm rồi lưu quyết định nếu bạn đồng ý.</p></div>`).join("")}
         <div class="tts-final-text"><b>Văn bản thực tế đã dùng để tạo audio (final_text):</b><p>${escapeHtml(cue.final_text || "Chưa có final_text từ lần tạo giọng này")}</p></div>
         <div class="tts-error"><b>Lỗi cuối:</b> ${escapeHtml(cue.final_error || "")}</div>
         <div class="tts-attempts">${attempts || `<p class="tts-warning">Không có audio attempt hợp lệ.</p>`}</div>

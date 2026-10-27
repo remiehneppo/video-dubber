@@ -1,4 +1,5 @@
 from __future__ import annotations
+from dubber.core.job_control import JobPaused
 
 from copy import deepcopy
 
@@ -975,9 +976,10 @@ def run_asr(ctx: StageContext) -> None:
             ctx.store.save()
 
         logger.info("stage asr provider concurrency=%s pending=%s", concurrency.asr_limit, len(pending))
-        run_bounded(pending, transcribe, max_workers=concurrency.asr_limit, on_completion=save_completion)
+        run_bounded(pending, transcribe, max_workers=concurrency.asr_limit, on_completion=save_completion, check_pause=ctx.check_pause)
     else:
         for index, segment in pending:
+            ctx.check_pause()
             segment_id = str(segment["segment_id"])
             raw_path = ctx.paths.raw_dir / "asr" / f"{segment_id}.json"
             text = f"Mock transcript segment {index} for vertical slice."
@@ -1262,6 +1264,7 @@ def run_glossary(ctx: StageContext, *, glossary_review: bool) -> bool:
                 extract_terms,
                 max_workers=concurrency.llm_limit,
                 on_completion=save_completion,
+                check_pause=ctx.check_pause,
             )
         except LLMRequestBudgetError:
             glossary_path = ctx.paths.artifact_path("glossary.draft.json")
@@ -1890,6 +1893,7 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
                 translate_block,
                 max_workers=concurrency.llm_limit,
                 on_completion=save_completion,
+                check_pause=ctx.check_pause,
             )
         except TranslationProtectedSpanManualReviewRequired as exc:
             _publish_translation_error_review_required(
@@ -3192,6 +3196,7 @@ def run_tts(
     crash_after_segments: int | None = None,
     tts_review_handler: Callable[[TTSReviewRequest], TTSReviewDecision] | None = None,
 ) -> Path:
+    from dubber.pipeline import workflow
     cue_artifact = (
         "dubbing_cues.v3.json"
         if ctx.paths.artifact_path("dubbing_cues.v3.json").exists()
@@ -3259,10 +3264,11 @@ def run_tts(
         reusable = (
             checkpoint_entry.status == StageStatus.COMPLETED
             and prior_row is not None
+            and prior_row.get("spoken_text") == segment.get("spoken_text")
             and ctx.paths.resolve_relative(str(prior_row["audio_path"])).exists()
         )
         if reusable:
-            rows_by_id[cue_id] = prior_row
+            rows_by_id[cue_id] = {**prior_row, "display_text": segment.get("display_text", prior_row.get("display_text"))}
         elif checkpoint_entry.status == StageStatus.COMPLETED:
             rebuilt_row = _tts_row_from_completed_checkpoint(ctx, segment, checkpoint_entry.artifact)
             if rebuilt_row is not None:
@@ -3314,6 +3320,8 @@ def run_tts(
                     ffmpeg=ctx.ffmpeg,
                     quality_retry_attempts=tts_config.quality_retry_attempts,
                     rephrase_attempts=tts_config.rephrase_attempts,
+                    require_rephrase_approval=workflow.enabled(ctx.paths.root),
+                    check_pause=ctx.check_pause,
                     max_speedup_ratio=tts_config.max_speedup_ratio,
                     min_rms=tts_config.min_rms,
                     silence_rms_threshold=tts_config.silence_rms_threshold,
@@ -3425,7 +3433,9 @@ def run_tts(
                 )
                 completion_failures.clear()
                 try:
-                    run_bounded(pending, produce, max_workers=worker_count, on_completion=save_completion)
+                    run_bounded(pending, produce, max_workers=worker_count, on_completion=save_completion, check_pause=ctx.check_pause)
+                except JobPaused:
+                    raise
                 except BaseException:
                     non_manual = [error for error in completion_failures if not is_manual_tts_review_error(error)]
                     if non_manual:
@@ -3447,7 +3457,7 @@ def run_tts(
                 if str(segment["segment_id"]) in manual_failures
             ]
             review_requests = [
-                TTSReviewRequest(paths=ctx.paths, cue=segment, all_cues=segments, failed_row=failed_row)
+                TTSReviewRequest(paths=ctx.paths, cue=segment, all_cues=cues, failed_row=failed_row)
                 for segment, failed_row, _ in ordered_manual_failures
             ]
             review_many = getattr(tts_review_handler, "review_many", None)
@@ -3459,7 +3469,7 @@ def run_tts(
             review_request = TTSReviewRequest(
                 paths=ctx.paths,
                 cue=failed_segment,
-                all_cues=segments,
+                all_cues=cues,
                 failed_row=failed_row,
             )
             decision = tts_review_handler(review_request)
@@ -3509,6 +3519,7 @@ def run_tts(
             save_manifest()
     else:
         for index, segment in pending:
+            ctx.check_pause()
             cue_id = str(segment["segment_id"])
             row = produce_mock_tts_segment(paths=ctx.paths, segment=segment)
             spoken_text = _tts_text_for_segment(segment)
@@ -3667,10 +3678,31 @@ def _apply_tts_override(segment: dict[str, object], override: dict[str, object])
 
 
 def run_mixing(ctx: StageContext, copied_input: Path, tts_audio: Path, duration_ms: int) -> Path:
+    from dubber.pipeline import workflow
+    import uuid
+    ctx.check_pause()
+    if not workflow.enabled(ctx.paths.root):
+        return _render_mixing(ctx, copied_input, tts_audio, duration_ms)
+    revision = uuid.uuid4().hex
+    directory = ctx.paths.output_dir / "revisions" / revision
+    directory.mkdir(parents=True)
+    output = _render_mixing(ctx, copied_input, tts_audio, duration_ms, export_dir=directory)
+    ctx.check_pause()
+    files = {"video": output, "audio": directory / "final_mix.wav", "qa": directory / f"{copied_input.stem}_vi.qa.json"}
+    if (directory / "subtitles.ass").exists() and ctx.config.subtitles.output_sidecar:
+        files["subtitles"] = directory / "subtitles.ass"
+    write_json_atomic(ctx.paths.output_dir / "published.json", {
+        "revision": revision, "content_revision": workflow.audio_revision(ctx.paths.root),
+        "files": {kind: ctx.paths.to_relative(path) for kind, path in files.items()},
+    })
+    return output
+
+
+def _render_mixing(ctx: StageContext, copied_input: Path, tts_audio: Path, duration_ms: int, *, export_dir: Path | None = None) -> Path:
     logger.info("stage mixing started tts_audio=%s", tts_audio)
     ctx.store.mark_stage(StageName.MIXING, StageStatus.RUNNING)
     ctx.store.save()
-    final_audio = ctx.paths.audio_dir / "final_mix.wav"
+    final_audio = (export_dir or ctx.paths.audio_dir) / "final_mix.wav"
     ctx.ffmpeg.mix_commentary_audio(
         ctx.paths.audio_dir / "original.wav",
         tts_audio,
@@ -3679,16 +3711,17 @@ def run_mixing(ctx: StageContext, copied_input: Path, tts_audio: Path, duration_
         tts_boost_db=ctx.config.mixing.tts_boost_db,
         final_loudness_normalization=ctx.config.mixing.final_loudness_normalization,
     )
-    output_video = ctx.paths.output_dir / f"{copied_input.stem}_vi.mp4"
+    published_video = (export_dir or ctx.paths.output_dir) / f"{copied_input.stem}_vi.mp4"
+    output_video = (export_dir or ctx.paths.output_dir) / f"{copied_input.stem}_vi.pending.mp4"
     muxed_video = output_video
     if ctx.config.subtitles.enabled:
-        muxed_video = ctx.paths.output_dir / f"{copied_input.stem}_vi.mux.mp4"
+        muxed_video = (export_dir or ctx.paths.output_dir) / f"{copied_input.stem}_vi.mux.mp4"
     ctx.ffmpeg.mux_video_audio(copied_input, final_audio, muxed_video)
     subtitle_ass_path: Path | None = None
     if ctx.config.subtitles.enabled:
         if ctx.config.subtitles.mode != "burn_in":
             raise ValueError(f"Unsupported subtitles.mode: {ctx.config.subtitles.mode}")
-        subtitle_ass_path = ctx.paths.artifact_path("subtitles.ass")
+        subtitle_ass_path = (export_dir / "subtitles.ass") if export_dir else ctx.paths.artifact_path("subtitles.ass")
         video_width, video_height = _video_dimensions(ctx.ffmpeg.probe(muxed_video))
         subtitle_ass_path.write_text(
             render_ass(
@@ -3700,7 +3733,7 @@ def run_mixing(ctx: StageContext, copied_input: Path, tts_audio: Path, duration_
             encoding="utf-8",
         )
         ctx.ffmpeg.burn_in_subtitles(muxed_video, subtitle_ass_path, output_video)
-    qa_path = ctx.paths.output_dir / f"{copied_input.stem}_vi.qa.json"
+    qa_path = (export_dir or ctx.paths.output_dir) / f"{copied_input.stem}_vi.qa.json"
     tts_manifest_path = ctx.paths.artifact_path("tts_manifest.v2.json")
     tts_manifest = read_json(tts_manifest_path) if tts_manifest_path.exists() else {"segments": []}
     tts_segments = list(tts_manifest.get("segments", []))
@@ -3769,6 +3802,8 @@ def run_mixing(ctx: StageContext, copied_input: Path, tts_audio: Path, duration_
             path=subtitle_ass_path,
             status=StageStatus.RUNNING,
         )
+    output_video.replace(published_video)
+    output_video = published_video
     publisher.publish_file(
         stage=StageName.MIXING,
         name="output_video",

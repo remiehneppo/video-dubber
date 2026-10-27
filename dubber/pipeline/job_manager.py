@@ -14,6 +14,8 @@ from dubber.core.enums import JobStatus, StageName, StageStatus
 from dubber.core.io import read_json, write_json_atomic
 from dubber.core.paths import WorkspacePaths
 from dubber.core.models import utc_now_iso
+from dubber.core.job_control import exclusive_job, job_lock, JobPaused
+from dubber.pipeline import workflow
 from dubber.orchestrator.artifact_manifest import ArtifactManifest
 from dubber.orchestrator.checkpoint_store import CheckpointStore
 from dubber.orchestrator.segment_checkpoint_store import SegmentCheckpointStore
@@ -48,6 +50,7 @@ class RunOptions:
     crash_stage: str | None = None
     crash_after_segments: int | None = None
     job_id: str | None = None
+    review_workflow: bool = False
 
 
 @dataclass(frozen=True)
@@ -81,6 +84,11 @@ class JobManager:
         self.tts_review_handler = tts_review_handler
 
     def run(self, options: RunOptions, *, stop_after: StageName | None = None) -> RunSummary:
+        options = replace(options, job_id=options.job_id or f"job_{uuid.uuid4().hex[:12]}")
+        with job_lock(options.workspace_dir / options.job_id):
+            return self._run(options, stop_after=stop_after)
+
+    def _run(self, options: RunOptions, *, stop_after: StageName | None = None) -> RunSummary:
         config = load_config(options.config_path or Path("config.example.yaml"))
         if self.concurrency is None:
             self.concurrency = ProviderConcurrency(config.runtime)
@@ -117,6 +125,7 @@ class JobManager:
             crash_after_segments=options.crash_after_segments,
         )
 
+    @exclusive_job
     def resume(
         self,
         workspace_dir: Path,
@@ -135,6 +144,10 @@ class JobManager:
             self.concurrency = ProviderConcurrency(config.runtime)
         self._restore_provider_context(paths, config)
         ctx = self._context(paths, store, manifest, config)
+        (paths.root / ".pause-requested").unlink(missing_ok=True)
+        phase = workflow.phase(paths.root)
+        if store.state.status == JobStatus.WAITING_REVIEW and phase and not workflow.approved(paths.root, phase):
+            return self._summary(ctx, JobStatus.WAITING_REVIEW)
         plan = self._build_resume_plan(
             ctx,
             from_stage=from_stage,
@@ -142,6 +155,9 @@ class JobManager:
             invalidate_missing_artifacts=True,
         )
         if plan.already_completed or plan.start_stage is None:
+            if store.state.status != JobStatus.COMPLETED:
+                store.mark_job(JobStatus.COMPLETED)
+                store.save()
             return self._summary(ctx, JobStatus.COMPLETED)
         start_stage = plan.start_stage
         if from_stage is not None:
@@ -164,7 +180,7 @@ class JobManager:
                 manifest = ArtifactManifest.load(paths.manifest_file)
                 ctx = self._context(paths, store, manifest, config)
                 start_stage = StageName.TRANSLATION
-            elif store.state.status == JobStatus.WAITING_REVIEW:
+            elif store.state.stages[StageName.GLOSSARY].status == StageStatus.WAITING_REVIEW:
                 return self._summary(ctx, JobStatus.WAITING_REVIEW)
         if start_stage == StageName.TRANSLATION and store.state.status == JobStatus.WAITING_REVIEW:
             if not paths.artifact_path("review.locked.json").exists():
@@ -273,22 +289,30 @@ class JobManager:
         ctx.store.save()
         try:
             if start_index <= stages.index(StageName.JOB_INIT):
+                ctx.check_pause()
                 run_job_init(ctx, copied_input)
                 if stop_after == StageName.JOB_INIT:
                     return self._summary(ctx, JobStatus.RUNNING)
             if start_index <= stages.index(StageName.AUDIO_EXTRACT):
+                ctx.check_pause()
                 duration_ms = run_audio_extract(ctx, copied_input)
                 if stop_after == StageName.AUDIO_EXTRACT:
                     return self._summary(ctx, JobStatus.RUNNING)
             if start_index <= stages.index(StageName.VAD):
+                ctx.check_pause()
                 run_vad(ctx)
                 if stop_after == StageName.VAD:
                     return self._summary(ctx, JobStatus.RUNNING)
             if start_index <= stages.index(StageName.ASR):
+                ctx.check_pause()
                 run_asr(ctx)
                 if stop_after == StageName.ASR:
                     return self._summary(ctx, JobStatus.RUNNING)
+            ctx.check_pause()
+            if workflow.wait_for_review(ctx, "source"):
+                return self._summary(ctx, JobStatus.WAITING_REVIEW)
             if start_index <= stages.index(StageName.GLOSSARY):
+                ctx.check_pause()
                 if run_glossary(ctx, glossary_review=glossary_review):
                     ctx.store.mark_job(JobStatus.WAITING_REVIEW)
                     ctx.store.save()
@@ -296,13 +320,17 @@ class JobManager:
                 if stop_after == StageName.GLOSSARY:
                     return self._summary(ctx, JobStatus.RUNNING)
             if start_index <= stages.index(StageName.TRANSLATION):
+                ctx.check_pause()
                 if run_translation(ctx, total_duration_ms=duration_ms):
                     ctx.store.mark_job(JobStatus.WAITING_REVIEW)
                     ctx.store.save()
                     return self._summary(ctx, JobStatus.WAITING_REVIEW)
                 if stop_after == StageName.TRANSLATION:
                     return self._summary(ctx, JobStatus.RUNNING)
+            if workflow.wait_for_review(ctx, "script"):
+                return self._summary(ctx, JobStatus.WAITING_REVIEW)
             if start_index <= stages.index(StageName.TTS):
+                ctx.check_pause()
                 tts_audio = run_tts(
                     ctx,
                     duration_ms,
@@ -322,7 +350,16 @@ class JobManager:
                         tts_segments=list(tts_manifest["segments"]),
                         output_audio=tts_audio,
                     )
+            ctx.check_pause()
+            if workflow.wait_for_review(ctx, "audio"):
+                return self._summary(ctx, JobStatus.WAITING_REVIEW)
             output_video = run_mixing(ctx, copied_input, tts_audio, duration_ms)
+        except JobPaused:
+            if ctx.store.state.current_stage == StageName.MIXING:
+                ctx.store.mark_stage(StageName.MIXING, StageStatus.PENDING)
+            ctx.store.mark_job(JobStatus.PAUSED)
+            ctx.store.save()
+            return self._summary(ctx, JobStatus.PAUSED)
         except TTSReviewPending:
             progress = ctx.store.state.stages[StageName.TTS]
             ctx.store.mark_stage(
@@ -332,6 +369,8 @@ class JobManager:
             ctx.store.save()
             return self._summary(ctx, JobStatus.WAITING_REVIEW)
         except Exception as exc:
+            if ctx.store.state.current_stage == StageName.MIXING:
+                ctx.store.mark_stage(StageName.MIXING, StageStatus.FAILED, error=str(exc))
             ctx.store.mark_job(JobStatus.FAILED, error=str(exc))
             ctx.store.save()
             raise
@@ -518,7 +557,19 @@ class JobManager:
     def rerun_segment(self, workspace_dir: Path, job_id: str, stage: StageName, segment_id: str) -> RunSummary:
         if stage != StageName.TTS:
             raise ValueError(f"Segment rerun is not supported for stage: {stage.value}")
+        return self.rerun_segments(workspace_dir, job_id, [segment_id])
+
+    @exclusive_job
+    def rerun_segments(self, workspace_dir: Path, job_id: str, segment_ids: list[str]) -> RunSummary:
+        """Regenerate selected cues once, retaining compatible upstream and TTS work."""
         paths = WorkspacePaths.create(workspace_dir, job_id)
+        if workflow.enabled(paths.root) and not workflow.approved(paths.root, "script"):
+            raise ValueError("Approve current script before regenerating audio")
+        if workflow.enabled(paths.root):
+            review = workflow.payload(paths.root, "workflow.v1.json")
+            review.setdefault("approvals", {}).pop("audio", None)
+            review.pop("phase", None)
+            write_json_atomic(paths.artifact_path("workflow.v1.json"), review)
         store = CheckpointStore.load(paths.job_state_file)
         manifest = ArtifactManifest.load(paths.manifest_file)
         config = self._load_resolved_config(paths)
@@ -534,16 +585,38 @@ class JobManager:
         )
         copied_input = paths.resolve_relative(store.state.input_file)
         duration_ms = self.ffmpeg.duration_ms(copied_input)
-        cues = read_json(paths.artifact_path("dubbing_cues.v3.json"))["cues"]
-        matching = [cue for cue in cues if str(cue["cue_id"]) == segment_id]
-        if not matching:
-            raise ValueError(f"Unknown segment_id: {segment_id}")
+        cue_file = "dubbing_cues.v3.json" if paths.artifact_path("dubbing_cues.v3.json").exists() else "dubbing_cues.v2.json"
+        cues = read_json(paths.artifact_path(cue_file))["cues"]
+        known_ids = {str(cue["cue_id"]) for cue in cues}
+        if not segment_ids or not set(segment_ids).issubset(known_ids):
+            raise ValueError("Unknown or empty segment ids")
 
         checkpoint = SegmentCheckpointStore.load(paths.artifact_path("tts_segments.v1.json"))
-        checkpoint.mark(segment_id, StageStatus.PENDING)
+        for segment_id in segment_ids:
+            checkpoint.mark(segment_id, StageStatus.PENDING)
         checkpoint.save()
-        tts_audio = run_tts(ctx, duration_ms)
-        output_video = run_mixing(ctx, copied_input, tts_audio, duration_ms)
+        store.mark_job(JobStatus.RUNNING)
+        store.save()
+        try:
+            tts_audio = run_tts(ctx, duration_ms, tts_review_handler=self.tts_review_handler)
+            ctx.check_pause()
+            if workflow.wait_for_review(ctx, "audio"):
+                return self._summary(ctx, JobStatus.WAITING_REVIEW)
+            output_video = run_mixing(ctx, copied_input, tts_audio, duration_ms)
+        except JobPaused:
+            store.mark_job(JobStatus.PAUSED)
+            store.save()
+            return self._summary(ctx, JobStatus.PAUSED)
+        except TTSReviewPending:
+            progress = store.state.stages[StageName.TTS]
+            store.mark_stage(StageName.TTS, StageStatus.WAITING_REVIEW, done=progress.done, total=progress.total)
+            store.mark_job(JobStatus.WAITING_REVIEW)
+            store.save()
+            return self._summary(ctx, JobStatus.WAITING_REVIEW)
+        except Exception as exc:
+            store.mark_job(JobStatus.FAILED, error=str(exc))
+            store.save()
+            raise
         store.mark_job(JobStatus.COMPLETED)
         store.save()
         manifest.save()
@@ -575,6 +648,7 @@ class JobManager:
                 "domain": config.project.domain,
                 "domain_profile": config.project.domain_profile,
                 "glossary_review": options.glossary_review,
+                "review_workflow": options.review_workflow,
                 "config_path": str(config_path) if config_path is not None else None,
                 "config_snapshot": snapshot,
             },

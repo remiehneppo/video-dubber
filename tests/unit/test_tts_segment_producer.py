@@ -438,7 +438,8 @@ def test_produce_provider_tts_segment_trims_leading_silence(tmp_path: Path) -> N
     assert row["quality_report"]["ok"] is True
 
 
-def test_produce_provider_tts_segment_rephrases_audio_that_exceeds_max_speedup(tmp_path: Path) -> None:
+@pytest.mark.parametrize("require_approval", [False, True])
+def test_produce_provider_tts_segment_rephrases_audio_that_exceeds_max_speedup(tmp_path: Path, require_approval) -> None:
     paths = WorkspacePaths.create(tmp_path, "job_test")
     segment = {
         "segment_id": "seg_000001",
@@ -450,6 +451,19 @@ def test_produce_provider_tts_segment_rephrases_audio_that_exceeds_max_speedup(t
     llm = FakeLLM("Ngắn gọn.")
     providers = ProviderBundle(asr=None, llm=llm, tts=tts)
     concurrency = RecordingConcurrency()
+
+    if require_approval:
+        original = "Đây là một câu tiếng Việt khá dài cần được rút gọn."
+        with pytest.raises(ValueError, match="suggestion_requires_approval"):
+            asyncio.run(produce_provider_tts_segment(
+                paths=paths, segment=segment, text=original, provider_bundle=providers,
+                ffmpeg=FakeFFmpeg(), concurrency=concurrency, require_rephrase_approval=True,
+            ))
+        assert tts.texts == [original]
+        trace = json.loads((paths.raw_dir / "tts/seg_000001.quality.json").read_text())
+        assert trace["final_text"] == original
+        assert trace["quality_attempts"][-1]["suggested_spoken_text"] == "Ngắn gọn."
+        return
 
     row = asyncio.run(
         produce_provider_tts_segment(

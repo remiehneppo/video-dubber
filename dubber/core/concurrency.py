@@ -77,6 +77,7 @@ def run_bounded(
     *,
     max_workers: int,
     on_completion: Callable[[TaskCompletion[T, R]], None] | None = None,
+    check_pause: Callable[[], None] | None = None,
 ) -> list[R]:
     """Run a bounded number of tasks and persist completions on the caller thread.
 
@@ -98,7 +99,13 @@ def run_bounded(
         futures: dict[Future[R], tuple[int, T]] = {}
 
         def submit_one() -> bool:
-            nonlocal next_index
+            nonlocal next_index, first_error
+            if check_pause is not None:
+                try:
+                    check_pause()
+                except BaseException as exc:
+                    first_error = first_error or exc
+                    return False
             if next_index >= len(indexed):
                 return False
             index, item = indexed[next_index]
@@ -107,7 +114,8 @@ def run_bounded(
             return True
 
         for _ in range(min(max_workers, len(indexed))):
-            submit_one()
+            if not submit_one():
+                break
 
         while futures:
             done, _ = wait(futures, return_when=FIRST_COMPLETED)

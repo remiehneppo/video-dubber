@@ -19,6 +19,22 @@ from dubber.core.models import RuntimeConfig
 from dubber.pipeline.job_manager import BatchManager, BatchOptions, JobManager, RunSummary
 
 
+def test_pause_stops_submission_and_persists_in_flight_completions():
+    from dubber.core.job_control import JobPaused
+    requested = threading.Event()
+    completed = []
+    def worker(value):
+        requested.set()
+        return value
+    def check():
+        if requested.is_set():
+            raise JobPaused("paused")
+    with pytest.raises(JobPaused):
+        run_bounded(range(10), worker, max_workers=1,
+                    check_pause=check, on_completion=lambda item: completed.append(item.result))
+    assert completed == [0]
+
+
 def test_run_bounded_respects_limit_and_returns_input_order() -> None:
     lock = threading.Lock()
     in_flight = 0

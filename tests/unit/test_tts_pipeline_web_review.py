@@ -16,6 +16,8 @@ from dubber.pipeline.stage_context import StageContext
 from dubber.providers.factory import ProviderBundle
 from dubber.tts.mock import synthesize_tone_wav
 from dubber.tts.web_review import PersistentTTSReviewHandler, TTSReviewPending, load_tts_review
+from dubber.tts.web_review import cue_set_checksum, decide_tts_review
+from dubber.tts.interactive_review import save_tts_interactive_override, load_tts_interactive_overrides
 
 
 class FakeFFmpeg:
@@ -23,9 +25,11 @@ class FakeFFmpeg:
         return 900
 
 
+@pytest.mark.parametrize("with_override", [False, True])
 def test_run_tts_collects_every_manual_failure_before_persisting_review(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    with_override: bool,
 ) -> None:
     cues = [
         {
@@ -50,6 +54,8 @@ def test_run_tts_collects_every_manual_failure_before_persisting_review(
     store.save()
     manifest.save()
     write_json_atomic(paths.artifact_path("dubbing_cues.v2.json"), {"schema_version": "2.0", "cues": cues})
+    if with_override:
+        save_tts_interactive_override(paths, cue_id="cue_0", action="edit", display_text="Edited display", spoken_text="Edited speech", cue_set_checksum=cue_set_checksum(cues))
     write_json_atomic(
         paths.artifact_path("speech_timeline.v1.json"),
         {"schema_version": "1.0", "speech_intervals": [], "silence_intervals": []},
@@ -99,6 +105,10 @@ def test_run_tts_collects_every_manual_failure_before_persisting_review(
         stages.run_tts(ctx, 3000, tts_review_handler=PersistentTTSReviewHandler())
 
     assert sorted(provider_calls) == ["cue_0", "cue_1", "cue_2"]
+    if with_override:
+        review = load_tts_review(paths)
+        decide_tts_review(paths, review_id=str(review["review_id"]), cue_id="cue_0", action="edit", display_text="Reviewed display", spoken_text="Reviewed speech")
+        assert load_tts_interactive_overrides(paths, expected_cue_set_checksum=cue_set_checksum(cues))["cue_0"]["spoken_text"] == "Reviewed speech"
     review = load_tts_review(paths)
     assert [cue["cue_id"] for cue in review["cues"]] == ["cue_0", "cue_1", "cue_2"]
     assert review["status"] == "pending"

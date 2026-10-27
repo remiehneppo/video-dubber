@@ -411,15 +411,11 @@ def test_web_api_previews_and_queues_resume(tmp_path: Path, monkeypatch) -> None
     workspace = tmp_path / "workspace"
     job = workspace / "job_resume"
     job.mkdir(parents=True)
-    (job / "job_state.json").write_text(
-        json.dumps({
-            "job_id": "job_resume",
-            "status": "failed",
-            "current_stage": "translation",
-            "updated_at": "2026-01-01T00:00:00+00:00",
-        }),
-        encoding="utf-8",
-    )
+    from dubber.orchestrator.checkpoint_store import CheckpointStore
+    from dubber.core.enums import JobStatus
+    store = CheckpointStore.create(job / "job_state.json", job_id="job_resume", input_file=Path("input/video.mp4"))
+    store.mark_job(JobStatus.FAILED)
+    store.save()
     calls: list[tuple[str, StageName | None, bool]] = []
 
     class FakePlan:

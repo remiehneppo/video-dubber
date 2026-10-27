@@ -102,7 +102,8 @@ def test_run_mixing_skips_burn_in_when_subtitles_disabled(tmp_path: Path) -> Non
     output = run_mixing(ctx, copied_input, tts_audio, duration_ms=1_000)
 
     assert output == ctx.paths.output_dir / "input_vi.mp4"
-    assert ffmpeg.mux_calls == [(copied_input, ctx.paths.audio_dir / "final_mix.wav", output)]
+    assert ffmpeg.mux_calls == [(copied_input, ctx.paths.audio_dir / "final_mix.wav", output.with_suffix(".pending.mp4"))]
+    assert output.is_file() and not output.with_suffix(".pending.mp4").exists()
     assert ffmpeg.burn_calls == []
     assert not ctx.paths.artifact_path("subtitles.ass").exists()
 
@@ -117,7 +118,8 @@ def test_run_mixing_burns_in_subtitles_and_publishes_sidecar(tmp_path: Path) -> 
     ass_path = ctx.paths.artifact_path("subtitles.ass")
     assert output == ctx.paths.output_dir / "input_vi.mp4"
     assert ffmpeg.mux_calls == [(copied_input, ctx.paths.audio_dir / "final_mix.wav", muxed)]
-    assert ffmpeg.burn_calls == [(muxed, ass_path, output)]
+    assert ffmpeg.burn_calls == [(muxed, ass_path, output.with_suffix(".pending.mp4"))]
+    assert output.is_file() and not output.with_suffix(".pending.mp4").exists()
     assert ass_path.exists()
     assert "Source line" in ass_path.read_text(encoding="utf-8")
     assert "Dòng dịch" in ass_path.read_text(encoding="utf-8")

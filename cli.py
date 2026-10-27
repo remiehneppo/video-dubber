@@ -44,6 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--domain")
     run_parser.add_argument("--domain-profile")
     run_parser.add_argument("--provider-mode", choices=["mock", "openai_compatible"], default="mock")
+    run_parser.add_argument("--review-workflow", action="store_true", help="Pause for source, script and audio approval in Studio")
     run_parser.add_argument("--glossary-review", action="store_true", default=False)
     run_parser.add_argument("--no-glossary-review", action="store_false", dest="glossary_review")
     run_parser.add_argument("--crash-stage", choices=[stage.value for stage in StageName])
@@ -160,7 +161,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    manager = JobManager(tts_review_handler=TerminalTTSReviewHandler().review)
+    from dubber.tts.web_review import PersistentTTSReviewHandler
+    handler = PersistentTTSReviewHandler() if getattr(args, "review_workflow", False) else TerminalTTSReviewHandler().review
+    manager = JobManager(tts_review_handler=handler)
     try:
         summary = manager.run(
             RunOptions(
@@ -171,11 +174,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                 domain_profile=args.domain_profile,
                 provider_mode=args.provider_mode,
                 glossary_review=bool(args.glossary_review),
+                review_workflow=bool(getattr(args, "review_workflow", False)),
                 crash_stage=args.crash_stage,
                 crash_after_segments=args.crash_after_segments,
             )
         )
-        summary = TerminalReviewSession().complete_waiting_reviews(manager, Path(args.workspace), summary)
+        if not bool(getattr(args, "review_workflow", False)):
+            summary = TerminalReviewSession().complete_waiting_reviews(manager, Path(args.workspace), summary)
     except Exception as exc:
         print(f"run failed: {exc}")
         return 1
@@ -184,7 +189,10 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_resume(args: argparse.Namespace) -> int:
-    manager = JobManager(tts_review_handler=TerminalTTSReviewHandler().review)
+    from dubber.pipeline.workflow import enabled
+    from dubber.tts.web_review import PersistentTTSReviewHandler
+    handler = PersistentTTSReviewHandler() if enabled(Path(args.workspace) / args.job) else TerminalTTSReviewHandler().review
+    manager = JobManager(tts_review_handler=handler)
     try:
         from_stage = StageName(args.from_stage) if args.from_stage else None
         if bool(getattr(args, "dry_run", False)):
@@ -202,7 +210,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
             from_stage=from_stage,
             no_cache=bool(args.no_cache),
         )
-        summary = TerminalReviewSession().complete_waiting_reviews(manager, Path(args.workspace), summary)
+        if not enabled(Path(args.workspace) / args.job):
+            summary = TerminalReviewSession().complete_waiting_reviews(manager, Path(args.workspace), summary)
     except Exception as exc:
         print(f"resume failed: {exc}")
         return 1
