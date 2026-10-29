@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from dubber.mixing.ducking import build_commentary_filter
@@ -151,6 +152,21 @@ class FFmpegAdapter:
         if not segments:
             raise ValueError("segments must not be empty")
         output_audio.parent.mkdir(parents=True, exist_ok=True)
+        if len(segments) > 32:
+            # Rebase bounded groups to avoid opening every cue at once or padding every cue to video time.
+            ordered = sorted(segments, key=lambda segment: segment[1])
+            with TemporaryDirectory(dir=output_audio.parent) as directory:
+                groups: list[tuple[Path, int]] = []
+                for offset in range(0, len(ordered), 32):
+                    group = ordered[offset:offset + 32]
+                    start_ms = group[0][1]
+                    group_audio = Path(directory) / f"group_{offset}.wav"
+                    self.assemble_commentary_track(
+                        [(path, start - start_ms) for path, start in group], group_audio
+                    )
+                    groups.append((group_audio, start_ms))
+                self.assemble_commentary_track(groups, output_audio)
+            return
         command: list[str] = ["ffmpeg", "-y"]
         for audio_path, _ in segments:
             command.extend(["-i", str(audio_path)])
@@ -184,6 +200,7 @@ class FFmpegAdapter:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+
 
     def mux_video_audio(self, input_video: Path, input_audio: Path, output_video: Path) -> None:
         output_video.parent.mkdir(parents=True, exist_ok=True)

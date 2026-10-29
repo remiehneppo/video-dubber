@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from dubber.core.paths import WorkspacePaths
@@ -60,7 +61,15 @@ def assemble_commentary_track(
                     mixed_audio_path,
                 )
         normalized_audio_path = _loudness_normalized_path(mixed_audio_path)
-        ffmpeg.normalize_loudness(mixed_audio_path, normalized_audio_path)
+        if (
+            not normalized_audio_path.exists()
+            or normalized_audio_path.stat().st_size == 0
+            or normalized_audio_path.stat().st_mtime < mixed_audio_path.stat().st_mtime
+        ):
+            with TemporaryDirectory(dir=normalized_audio_path.parent) as directory:
+                temporary_audio = Path(directory) / normalized_audio_path.name
+                ffmpeg.normalize_loudness(mixed_audio_path, temporary_audio)
+                temporary_audio.replace(normalized_audio_path)
         inputs.append((normalized_audio_path, start_ms))
     ffmpeg.assemble_commentary_track(inputs, output_audio)
 

@@ -121,6 +121,10 @@ Action:
 2. Confirm completed segments remain marked `completed`.
 3. Run `python3 cli.py resume --job {job_id}` to recover the TTS stage and render output.
 
+For long videos, a Web server may inherit a 1,024-file soft limit even when an interactive shell has a higher limit. Opening every cue in a single FFmpeg command can fail with `Too many open files`. Commentary assembly uses rebased groups of at most 32 inputs per FFmpeg process, retaining absolute cue timing and overlap mixing. Resume reuses completed TTS cues and up-to-date normalized WAV files; normalized cache files are published only after FFmpeg succeeds.
+
+In Studio's reviewed workflow, resolve any pending TTS decisions, then approve the current script if edits invalidated its approval. After TTS completes, the audio-review checkpoint requires listening and explicitly selecting **Xuất bản video**; ordinary resume does not bypass approval.
+
 ## Corrupt artifact
 
 Symptom: `python3 cli.py validate --job {job_id}` reports an invalid artifact such as `translated.v2`.

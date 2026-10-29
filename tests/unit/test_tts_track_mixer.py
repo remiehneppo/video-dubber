@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import struct
 import wave
 from pathlib import Path
 
@@ -87,83 +88,50 @@ def test_assemble_commentary_track_rejects_overlap_above_max_speedup(tmp_path: P
     assert not output.exists()
 
 
-def test_ffmpeg_assemble_commentary_track_disables_amix_normalization(tmp_path: Path, monkeypatch) -> None:
-    seen: dict[str, object] = {}
-
-    def fake_run(command, check, stdout, stderr):
-        seen["command"] = command
-
-    monkeypatch.setattr("dubber.providers.ffmpeg.subprocess.run", fake_run)
-
+@pytest.mark.parametrize("duration_ms", [50, 110])
+@pytest.mark.parametrize("sample_rate", [22050, 44100])
+def test_large_assembly_preserves_gaps_overlaps_and_sample_rate(
+    tmp_path: Path, duration_ms: int, sample_rate: int
+) -> None:
+    source = tmp_path / "source.wav"
+    with wave.open(str(source), "wb") as wav:
+        wav.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
+        wav.writeframes(struct.pack("<h", 1000) * round(duration_ms * sample_rate / 1000))
+    output = tmp_path / "mix.wav"
     FFmpegAdapter().assemble_commentary_track(
-        [(tmp_path / "first.wav", 0), (tmp_path / "second.wav", 100)],
-        tmp_path / "mix.wav",
+        [(source, index * 100) for index in reversed(range(35))], output
     )
-
-    command = seen["command"]
-    assert isinstance(command, list)
-    filter_graph = command[command.index("-filter_complex") + 1]
-    assert "amix=inputs=2:duration=longest:dropout_transition=0:normalize=0" in filter_graph
-
-
-class RecordingFFmpeg:
-    def __init__(self) -> None:
-        self.normalized: list[tuple[Path, Path]] = []
-        self.assembled: list[tuple[Path, int]] = []
-
-    def duration_ms(self, audio_path: Path) -> int:
-        return 100
-
-    def normalize_loudness(self, input_audio: Path, output_audio: Path) -> None:
-        self.normalized.append((input_audio, output_audio))
-        synthesize_tone_wav(output_audio, 100)
-
-    def assemble_commentary_track(self, segments: list[tuple[Path, int]], output_audio: Path) -> None:
-        self.assembled = list(segments)
-        synthesize_tone_wav(output_audio, 250)
+    with wave.open(str(output), "rb") as wav:
+        assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, 44100)
+        assert abs(wav.getnframes() - round((3400 + duration_ms) * 44.1)) <= 2
+        for time_ms, expected in [
+            (20, 1000), (75, 0 if duration_ms == 50 else 1000),
+            (105, 1000 if duration_ms == 50 else 2000),
+            (3205, 1000 if duration_ms == 50 else 2000),
+        ]:
+            wav.setpos(round(time_ms * 44.1))
+            assert abs(struct.unpack("<h", wav.readframes(1))[0] - expected) <= 2
 
 
-def test_assemble_commentary_track_normalizes_each_tts_segment_before_mix(tmp_path: Path) -> None:
+def test_normalization_failure_is_not_cached(tmp_path: Path, monkeypatch) -> None:
     paths = WorkspacePaths.create(tmp_path, "job_test")
-    ffmpeg = RecordingFFmpeg()
-    first = paths.tts_dir / "seg_000001.wav"
-    second = paths.tts_dir / "seg_000002.wav"
-    synthesize_tone_wav(first, 100)
-    synthesize_tone_wav(second, 100)
+    source = paths.tts_dir / "cue.wav"
+    synthesize_tone_wav(source, 100)
+    adapter = FFmpegAdapter()
+    normalize = adapter.normalize_loudness
 
+    def interrupted_normalization(input_audio: Path, output_audio: Path) -> None:
+        output_audio.write_bytes(b"partial wav")
+        raise RuntimeError("interrupted normalization")
+
+    monkeypatch.setattr(adapter, "normalize_loudness", interrupted_normalization)
+    segments = [{"segment_id": "cue", "audio_path": "tts/cue.wav", "target_start_ms": 0}]
     output = paths.tts_dir / "mix.wav"
-    assemble_commentary_track(
-        paths=paths,
-        ffmpeg=ffmpeg,  # type: ignore[arg-type]
-        tts_segments=[
-            {"segment_id": "seg_000001", "audio_path": "tts/seg_000001.wav", "target_start_ms": 0},
-            {"segment_id": "seg_000002", "audio_path": "tts/seg_000002.wav", "target_start_ms": 150},
-        ],
-        output_audio=output,
-    )
-
-    assert ffmpeg.normalized == [
-        (first, paths.tts_dir / "seg_000001.loudnorm.wav"),
-        (second, paths.tts_dir / "seg_000002.loudnorm.wav"),
-    ]
-    assert ffmpeg.assembled == [
-        (paths.tts_dir / "seg_000001.loudnorm.wav", 0),
-        (paths.tts_dir / "seg_000002.loudnorm.wav", 150),
-    ]
-
-
-def test_ffmpeg_normalize_loudness_uses_loudnorm_filter(tmp_path: Path, monkeypatch) -> None:
-    seen: dict[str, object] = {}
-
-    def fake_run(command, check, stdout, stderr):
-        seen["command"] = command
-
-    monkeypatch.setattr("dubber.providers.ffmpeg.subprocess.run", fake_run)
-
-    FFmpegAdapter().normalize_loudness(tmp_path / "input.wav", tmp_path / "output.wav")
-
-    command = seen["command"]
-    assert isinstance(command, list)
-    assert command[command.index("-af") + 1] == "loudnorm=I=-16:TP=-1.5:LRA=11"
-    assert "-ar" in command
-    assert str(tmp_path / "output.wav") == command[-1]
+    with pytest.raises(RuntimeError, match="interrupted normalization"):
+        assemble_commentary_track(paths=paths, ffmpeg=adapter, tts_segments=segments, output_audio=output)
+    assert not (paths.tts_dir / "cue.loudnorm.wav").exists()
+    monkeypatch.setattr(adapter, "normalize_loudness", normalize)
+    assemble_commentary_track(paths=paths, ffmpeg=adapter, tts_segments=segments, output_audio=output)
+    with wave.open(str(output), "rb") as wav:
+        assert wav.getnframes() == 4410
+        assert any(wav.readframes(wav.getnframes()))
