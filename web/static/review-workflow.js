@@ -29,7 +29,7 @@ const ReviewWorkflow = (() => {
       state.busy = true;
       try {
         await api(`${base}/${suffix}`, {method: "POST", headers: {"content-type": "application/json"}, ...(body ? {body: JSON.stringify(body)} : {})});
-        toast(message); state.busy = false; await loadJobs(); await loadJob(job.job_id);
+        toast(message); state.busy = false; await refreshAll(); await loadJob(job.job_id);
       } catch (error) { toast(error.message, true); }
       finally { state.busy = false; }
     }
