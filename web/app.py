@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from web.studio import media_response, register_studio_routes
 from web.video_download import download_youtube, normalize_youtube_url
+from web.provider_settings import NAME_PATTERN, ProviderSelection, provider_catalog
 
 from dubber.core.config import load_config
 from dubber.core.job_control import JobBusy, job_lock
@@ -55,7 +56,7 @@ class TTSReviewDecisionRequest(BaseModel):
     attempt_id: str | None = Field(default=None, max_length=128)
 
 
-class SourceJobRequest(BaseModel):
+class SourceJobRequest(ProviderSelection):
     model_config = ConfigDict(extra="forbid")
 
     root_id: int = Field(ge=0)
@@ -66,7 +67,7 @@ class SourceJobRequest(BaseModel):
     glossary_review: bool = False
 
 
-class URLJobRequest(BaseModel):
+class URLJobRequest(ProviderSelection):
     model_config = ConfigDict(extra="forbid")
 
     url: str = Field(min_length=1, max_length=4096)
@@ -113,6 +114,14 @@ def create_app(
                 for index, root in enumerate(trusted_roots)
             ],
         }
+
+    @app.get("/api/provider-settings")
+    async def get_provider_settings() -> dict:
+        try:
+            config = load_config(selected_config_path or Path("config.example.yaml"))
+        except (OSError, ValueError) as exc:
+            raise HTTPException(503, "Không đọc được cấu hình provider trên máy chủ") from exc
+        return await provider_catalog(config)
 
     @app.get("/api/sources")
     def browse_sources(
@@ -184,6 +193,7 @@ def create_app(
             payload.domain_profile,
             payload.glossary_review,
             selected_config_path,
+            payload,
         )
         return JSONResponse(
             status_code=202,
@@ -260,6 +270,10 @@ def create_app(
         domain: str | None = Query(None, max_length=100),
         domain_profile: str | None = Query(None, max_length=200),
         glossary_review: bool = False,
+        asr_model: str | None = Query(None, min_length=1, max_length=200, pattern=NAME_PATTERN),
+        llm_model: str | None = Query(None, min_length=1, max_length=200, pattern=NAME_PATTERN),
+        tts_model: str | None = Query(None, min_length=1, max_length=200, pattern=NAME_PATTERN),
+        tts_voice: str | None = Query(None, min_length=1, max_length=200, pattern=NAME_PATTERN),
     ) -> JSONResponse:
         safe_name = Path(filename).name
         if safe_name != filename or Path(safe_name).suffix.lower() not in UPLOAD_EXTENSIONS:
@@ -300,6 +314,7 @@ def create_app(
             domain_profile,
             glossary_review,
             selected_config_path,
+            ProviderSelection(asr_model=asr_model, llm_model=llm_model, tts_model=tts_model, tts_voice=tts_voice),
         )
         return JSONResponse(
             status_code=202,
@@ -638,6 +653,7 @@ def _run_url_job(
             _run_source_job(
                 workspace, input_path, job_id, payload.provider_mode, payload.domain,
                 payload.domain_profile, payload.glossary_review, config_path,
+                payload,
             )
     except JobBusy:
         return
@@ -654,6 +670,7 @@ def _run_source_job(
     domain_profile: str | None,
     glossary_review: bool,
     config_path: Path | None,
+    selection: ProviderSelection | None = None,
 ) -> None:
     try:
         _web_job_manager().run(RunOptions(
@@ -666,6 +683,10 @@ def _run_source_job(
             glossary_review=glossary_review,
             job_id=job_id,
             review_workflow=True,
+            asr_model=selection.asr_model if selection else None,
+            llm_model=selection.llm_model if selection else None,
+            tts_model=selection.tts_model if selection else None,
+            tts_voice=selection.tts_voice if selection else None,
         ))
     except JobBusy:
         return
@@ -682,24 +703,11 @@ def _run_uploaded_job(
     domain_profile: str | None,
     glossary_review: bool,
     config_path: Path | None,
+    selection: ProviderSelection | None = None,
 ) -> None:
     try:
-        try:
-            _web_job_manager().run(RunOptions(
-                input_path=upload_path,
-                workspace_dir=workspace,
-                config_path=config_path,
-                domain=domain or None,
-                domain_profile=domain_profile or None,
-                provider_mode=provider_mode,
-                glossary_review=glossary_review,
-                job_id=job_id,
-                review_workflow=True,
-            ))
-        except JobBusy:
-            return
-        except Exception as exc:
-            _mark_job_failed(workspace, job_id, upload_path.name, exc)
+        _run_source_job(workspace, upload_path, job_id, provider_mode, domain,
+                        domain_profile, glossary_review, config_path, selection)
     finally:
         upload_path.unlink(missing_ok=True)
 

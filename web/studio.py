@@ -19,6 +19,8 @@ from dubber.core.models import utc_now_iso
 from dubber.core.paths import WorkspacePaths
 from dubber.domain.profiles import protected_translation_errors
 from dubber.orchestrator.checkpoint_store import CheckpointStore
+from dubber.transcript.syllables import compute_syllable_budget, count_vietnamese_syllables
+from dubber.translation.compressor import shorten_vietnamese_for_budget
 from dubber.tts.interactive_review import load_tts_interactive_overrides, OVERRIDES_FILENAME
 from dubber.tts.web_review import cue_set_checksum
 
@@ -28,6 +30,15 @@ class CueEdit(BaseModel):
     cue_id: str = Field(min_length=1, max_length=200)
     display_text: str = Field(min_length=1, max_length=20000)
     spoken_text: str = Field(min_length=1, max_length=20000)
+    start_ms: int | None = Field(default=None, ge=0)
+    end_ms: int | None = Field(default=None, ge=0)
+
+
+class ShortenRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    cue_id: str = Field(min_length=1, max_length=200)
+    text: str | None = Field(default=None, max_length=20000)
+    target_syllables: int | None = Field(default=None, ge=1, le=500)
 
 
 class CueEdits(BaseModel):
@@ -102,6 +113,17 @@ def _base_cues(paths: WorkspacePaths) -> list[dict]:
 def _editor(paths: WorkspacePaths) -> dict:
     state = read_json(paths.job_state_file)
     cues = _base_cues(paths)
+    review = workflow.payload(paths.root, "tts_review.required.json")
+    review_pending = (state.get("status") == "waiting_review"
+                      and state.get("stages", {}).get("tts", {}).get("status") == "waiting_review"
+                      and review.get("status") == "pending")
+    review_ids = {str(cue["cue_id"]) for cue in review.get("cues", [])} if review_pending else set()
+    review_required = {str(cue["cue_id"]) for cue in review.get("cues", [])
+                       if cue.get("status") != "resolved"} if review_pending else set()
+    editable = (state.get("status") == "completed"
+                or (state.get("status") == "waiting_review" and workflow.phase(paths.root) in {"script", "audio"}
+                    and state.get("stages", {}).get("tts", {}).get("status") != "waiting_review")
+                or (review_pending and any(str(cue["cue_id"]) not in review_ids for cue in cues)))
     overrides = load_tts_interactive_overrides(paths, expected_cue_set_checksum=cue_set_checksum(cues))
     rows = {str(row.get("cue_id") or row.get("segment_id")): row for row in workflow.payload(paths.root, "tts_manifest.v2.json").get("segments", [])}
     config = read_json(paths.root / "config.resolved.json") if (paths.root / "config.resolved.json").exists() else {}
@@ -117,22 +139,47 @@ def _editor(paths: WorkspacePaths) -> dict:
         override, row = overrides.get(cue_id, {}), rows.get(cue_id, {})
         display = str(override.get("display_text", cue.get("display_text") or cue.get("translated_text") or ""))
         spoken = str(override.get("spoken_text", cue.get("spoken_text") or cue.get("translated_text") or ""))
-        next_start = int(cues[index + 1]["start_ms"]) if index + 1 < len(cues) else int(cue["end_ms"])
-        silence = min(int(settings.get("max_overflow_ms", 6000)), max(0, next_start - int(cue["end_ms"]) - int(settings.get("overflow_reserve_ms", 120))))
+        effective_start = int(override["start_ms"]) if override.get("start_ms") is not None else int(cue["start_ms"])
+        effective_end = int(override["end_ms"]) if override.get("end_ms") is not None else int(cue["end_ms"])
+        effective_dur = max(1, effective_end - effective_start)
+        next_start = int(cues[index + 1]["start_ms"]) if index + 1 < len(cues) else effective_end
+        silence = min(int(settings.get("max_overflow_ms", 6000)), max(0, next_start - effective_end - int(settings.get("overflow_reserve_ms", 120))))
         stale = not row or row.get("spoken_text") != spoken or not (paths.root / str(row.get("audio_path", "missing"))).is_file()
+        spoken_syllables = count_vietnamese_syllables(spoken)
+        budget = compute_syllable_budget(
+            effective_dur,
+            next_start - effective_end,
+            sps=rate,
+            max_speedup=cap,
+            max_borrow_silence_ms=int(settings.get("max_overflow_ms", 6000)),
+            reserve_ms=int(settings.get("overflow_reserve_ms", 120)),
+        )
         result.append({
-            **cue, "display_text": display, "spoken_text": spoken,
+            **cue,
+            "start_ms": effective_start,
+            "end_ms": effective_end,
+            "duration_ms": effective_dur,
+            "display_text": display,
+            "spoken_text": spoken,
+            "editable": editable and cue_id not in review_ids,
+            "needs_review": cue_id in review_required,
             "final_text": row.get("final_text", ""), "stale": stale,
             "has_audio": bool(row.get("audio_path")),
             "tts_duration_ms": row.get("tts_duration_ms"),
             "overflow_ms": row.get("overflow_ms", 0),
             "warnings": row.get("warnings", []),
             "estimated_duration_ms": round(len(spoken.split()) / rate * 1000),
-            "fit_warning": len(spoken.split()) / rate * 1000 > (int(cue["end_ms"]) - int(cue["start_ms"]) + silence) * cap,
+            "fit_warning": len(spoken.split()) / rate * 1000 > (effective_dur + silence) * cap,
+            "spoken_syllables": spoken_syllables,
+            "available_silence_ms": int(budget["available_silence_ms"]),
+            "effective_window_ms": int(budget["effective_window_ms"]),
+            "target_syllables": int(budget["target_syllables"]),
+            "max_syllables": int(budget["max_syllables"]),
+            "speech_rate_sps": round(spoken_syllables / max(0.2, effective_dur / 1000.0), 2),
         })
     return {
         "job_id": state["job_id"], "revision": workflow.digest([cues, workflow.payload(paths.root, OVERRIDES_FILENAME)]), "cues": result,
-        "editable": state.get("status") == "completed" or (state.get("status") == "waiting_review" and workflow.phase(paths.root) in {"script", "audio"} and state.get("stages", {}).get("tts", {}).get("status") != "waiting_review"),
+        "editable": editable, "tts_review_pending": review_pending,
         "workflow": {"enabled": workflow.enabled(paths.root), "phase": workflow.phase(paths.root),
                      "revision": workflow.revision(paths.root, workflow.phase(paths.root)) if workflow.phase(paths.root) else None,
                      "output_stale": bool(workflow.published(paths.root)) and workflow.published(paths.root).get("content_revision") != workflow.audio_revision(paths.root)},
@@ -185,12 +232,28 @@ def register_studio_routes(app: FastAPI, workspace: Path, resolve_job, manager_f
             ids = [edit.cue_id for edit in payload.cues]
             if len(set(ids)) != len(ids) or not set(ids).issubset(by_id):
                 raise HTTPException(400, "Unknown or duplicate cue ids")
+            if any(not by_id[cue_id]["editable"] for cue_id in ids):
+                raise HTTPException(409, "These cues belong to the active TTS review; edit them through the review decision")
             for edit in payload.cues:
                 cue = by_id[edit.cue_id]
                 errors = protected_translation_errors(cue.get("source_text", ""), edit.display_text, cue.get("protected_spans", []))
                 errors += protected_translation_errors(cue.get("source_text", ""), edit.spoken_text, cue.get("protected_spans", []))
                 if errors:
                     raise HTTPException(400, {"cue_id": edit.cue_id, "errors": errors})
+                if edit.start_ms is not None or edit.end_ms is not None:
+                    c_idx = next(i for i, c in enumerate(editor["cues"]) if c["cue_id"] == edit.cue_id)
+                    s_ms = edit.start_ms if edit.start_ms is not None else int(cue["start_ms"])
+                    e_ms = edit.end_ms if edit.end_ms is not None else int(cue["end_ms"])
+                    if e_ms <= s_ms or s_ms < 0:
+                        raise HTTPException(400, f"Invalid timing {s_ms} -> {e_ms} for cue {edit.cue_id}")
+                    if c_idx > 0:
+                        prev_end = int(editor["cues"][c_idx - 1]["end_ms"])
+                        if s_ms < prev_end:
+                            raise HTTPException(400, f"Cue {edit.cue_id} start_ms overlaps previous cue ({s_ms} < {prev_end})")
+                    if c_idx + 1 < len(editor["cues"]):
+                        next_start = int(editor["cues"][c_idx + 1]["start_ms"])
+                        if e_ms > next_start:
+                            raise HTTPException(400, f"Cue {edit.cue_id} end_ms overlaps next cue ({e_ms} > {next_start})")
             checksum = cue_set_checksum(_base_cues(paths))
             overrides = load_tts_interactive_overrides(paths, expected_cue_set_checksum=checksum)
             for edit in payload.cues:
@@ -198,7 +261,7 @@ def register_studio_routes(app: FastAPI, workspace: Path, resolve_job, manager_f
             write_json_atomic(paths.artifact_path(OVERRIDES_FILENAME), {
                 "schema_version": "2.0", "cue_set_checksum": checksum, "overrides": overrides,
             })
-            if workflow.enabled(paths.root):
+            if workflow.enabled(paths.root) and not editor["tts_review_pending"]:
                 current = workflow.payload(paths.root, "workflow.v1.json")
                 current["phase"] = "script"
                 write_json_atomic(paths.artifact_path("workflow.v1.json"), current)
@@ -212,6 +275,8 @@ def register_studio_routes(app: FastAPI, workspace: Path, resolve_job, manager_f
         paths = paths_for(job_id)
         with _write_lock(paths):
             editor = require_editable(paths, payload.revision)
+            if editor["tts_review_pending"]:
+                raise HTTPException(409, "Resolve the active TTS review before regenerating audio")
             if workflow.enabled(paths.root) and not workflow.approved(paths.root, "script"):
                 raise HTTPException(409, "Approve saved script before generation")
             ids = list(dict.fromkeys(payload.cue_ids or [cue["cue_id"] for cue in editor["cues"] if cue["stale"]]))
@@ -263,6 +328,96 @@ def register_studio_routes(app: FastAPI, workspace: Path, resolve_job, manager_f
         published = workflow.published_file(paths.root, kind)
         path = _safe_file(paths, paths.to_relative(published) if published else relative)
         return FileResponse(path, media_type="text/plain; charset=utf-8" if kind == "subtitles" else "audio/wav", filename=path.name)
+
+    @app.get("/api/jobs/{job_id}/editor/peaks")
+    def waveform_peaks(job_id: str, buckets: int = 600) -> dict:
+        import numpy as np
+        paths = paths_for(job_id)
+        buckets = max(100, min(2400, int(buckets)))
+        cache_path = paths.artifact_path("waveform_peaks.v1.json")
+        if cache_path.is_file():
+            try:
+                cached = read_json(cache_path)
+                if len(cached.get("peaks", [])) == buckets:
+                    return cached
+            except Exception:
+                pass
+
+        audio_candidates = [
+            paths.audio_dir / "original.wav",
+            paths.tts_dir / "mix.wav",
+            paths.audio_dir / "final_mix.wav",
+        ]
+        chosen = next((p for p in audio_candidates if p.is_file() and p.stat().st_size > 44), None)
+        peaks: list[float] = []
+        duration_ms = 0
+
+        if chosen is not None:
+            try:
+                with wave.open(str(chosen), "rb") as wf:
+                    channels = wf.getnchannels()
+                    sampwidth = wf.getsampwidth()
+                    sr = wf.getframerate()
+                    total_frames = wf.getnframes()
+                    if sampwidth == 2 and total_frames > 0 and sr > 0:
+                        duration_ms = int(total_frames * 1000 / sr)
+                        chunk_frames = max(1, total_frames // buckets)
+                        for _ in range(buckets):
+                            raw = wf.readframes(chunk_frames)
+                            if not raw:
+                                peaks.append(0.0)
+                                continue
+                            pcm = np.frombuffer(raw, dtype="<i2")
+                            if channels > 1:
+                                pcm = pcm.reshape(-1, channels).mean(axis=1)
+                            peak_val = float(np.max(np.abs(pcm))) / 32768.0
+                            peaks.append(round(min(1.0, peak_val), 3))
+            except Exception:
+                peaks = []
+
+        if not peaks:
+            editor_data = _editor(paths)
+            cues = editor_data.get("cues", [])
+            total_duration_ms = max((int(c["end_ms"]) for c in cues), default=10000)
+            duration_ms = max(1000, total_duration_ms)
+            step_ms = duration_ms / buckets
+            for b in range(buckets):
+                t_mid = (b + 0.5) * step_ms
+                in_cue = any(int(c["start_ms"]) <= t_mid <= int(c["end_ms"]) for c in cues)
+                peaks.append(round(0.65 if in_cue else 0.05, 2))
+
+        payload = {"schema_version": "1.0", "buckets": len(peaks), "duration_ms": duration_ms, "peaks": peaks}
+        try:
+            write_json_atomic(cache_path, payload)
+        except Exception:
+            pass
+        return payload
+
+    @app.post("/api/jobs/{job_id}/editor/shorten")
+    def shorten_cue(job_id: str, req: ShortenRequest) -> dict:
+        paths = paths_for(job_id)
+        editor_data = _editor(paths)
+        cue = next((c for c in editor_data["cues"] if c["cue_id"] == req.cue_id), None)
+        if cue is None:
+            raise HTTPException(404, "Cue not found")
+        text_to_shorten = (req.text if req.text is not None else str(cue["spoken_text"])).strip()
+        target_syl = req.target_syllables if req.target_syllables is not None else int(cue.get("target_syllables", 12))
+        max_syl = int(cue.get("max_syllables", target_syl + 2))
+        shortened = shorten_vietnamese_for_budget(
+            text_to_shorten,
+            max_syllables=target_syl,
+            source_text=str(cue.get("source_text", "")),
+            protected_spans=cue.get("protected_spans", []),
+        )
+        return {
+            "cue_id": req.cue_id,
+            "original_text": text_to_shorten,
+            "shortened_text": shortened,
+            "original_syllables": count_vietnamese_syllables(text_to_shorten),
+            "shortened_syllables": count_vietnamese_syllables(shortened),
+            "target_syllables": target_syl,
+            "max_syllables": max_syl,
+        }
 
     def resume_workflow(paths):
         try:

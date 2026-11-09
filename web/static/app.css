@@ -13,3 +13,4 @@ main{min-width:0}.topbar{min-height:86px;display:flex;align-items:center;gap:16p
 
 .job-id{gap:2px;max-width:360px}.job-id strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:600 13px var(--font)}.job-id small{overflow:hidden;text-overflow:ellipsis;font-family:var(--mono)}.detail-head h2{overflow-wrap:anywhere}.detail-job-id{margin:4px 0 12px;color:var(--muted);font:11px var(--mono)}
 .source-switch{flex-wrap:wrap;max-width:100%}
+.provider-settings{margin:20px 0 0;padding:16px;border:1px solid var(--border);border-radius:var(--radius);min-width:0}.provider-settings legend{padding:0 6px;font-weight:600}.provider-settings p{font-size:12px;overflow-wrap:anywhere}.provider-settings .form-grid{margin:14px 0}

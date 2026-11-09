@@ -1811,3 +1811,64 @@ def _write_transcript(paths: WorkspacePaths, segments: list[dict[str, object]]) 
         ),
         encoding="utf-8",
     )
+
+
+def test_boundary_selector_windows_large_timeline_and_handles_provider_error(tmp_path: Path) -> None:
+    from dubber.pipeline.stages import _boundary_selector
+    from dubber.providers.retry import ProviderRequestError
+
+    captured_payloads = []
+
+    class MockLLM:
+        async def complete_structured_json(self, system_prompt, user_prompt, schema, **kwargs):
+            payload = json.loads(user_prompt)
+            captured_payloads.append(payload)
+            allowed = payload["allowed_word_indices"]
+            return {"word_indices": [allowed[len(allowed) // 2]], "confidence": 0.95}
+
+    paths = WorkspacePaths.create(tmp_path, "job_test_boundary")
+    store = CheckpointStore.create(paths.job_state_file, job_id="job_test_boundary", input_file=Path("input/video.mp4"))
+    manifest = ArtifactManifest.create("job_test_boundary", paths.manifest_file)
+    ctx = StageContext(
+        paths=paths,
+        store=store,
+        manifest=manifest,
+        ffmpeg=None,
+        provider_mode="openai_compatible",
+        provider_bundle=ProviderBundle(asr=object(), llm=MockLLM(), tts=object()),
+        config=DubberConfig(),
+    )
+
+    selector = _boundary_selector(ctx)
+    assert selector is not None
+
+    words = [
+        {"word_index": i, "text": f"word{i}.", "start_ms": i * 100, "end_ms": i * 100 + 80}
+        for i in range(2000)
+    ]
+    allowed = [1000, 1005, 1010]
+    result = selector(words, allowed, 15000)
+
+    assert result == [1005]
+    assert len(captured_payloads) == 1
+    payload_words = captured_payloads[0]["words"]
+    assert len(payload_words) < 100
+    assert any(w["word_index"] == 1005 for w in payload_words)
+
+    class FailingLLM:
+        async def complete_structured_json(self, system_prompt, user_prompt, schema, **kwargs):
+            raise ProviderRequestError(provider="llm", attempts=1, cause=RuntimeError("400 Bad Request"))
+
+    ctx_failing = StageContext(
+        paths=paths,
+        store=store,
+        manifest=manifest,
+        ffmpeg=None,
+        provider_mode="openai_compatible",
+        provider_bundle=ProviderBundle(asr=object(), llm=FailingLLM(), tts=object()),
+        config=DubberConfig(),
+    )
+    failing_selector = _boundary_selector(ctx_failing)
+    assert failing_selector is not None
+    fallback_result = failing_selector(words, allowed, 15000)
+    assert fallback_result == []

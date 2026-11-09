@@ -43,6 +43,7 @@ from dubber.llm.schema import schema_errors
 from dubber.orchestrator.stage_artifacts import StageArtifacts
 from dubber.pipeline.stage_context import StageContext
 from dubber.providers.llm_openai_compatible import LLMStructuredOutputError
+from dubber.providers.retry import ProviderRequestError
 from dubber.subtitles.ass import build_spoken_subtitle_cues, render_ass
 from dubber.tts.interactive_review import (
     TTSReviewDecision,
@@ -66,7 +67,7 @@ from dubber.transcript.normalization import (
     find_source_normalization_candidates,
     normalize_transcript_segments,
 )
-from dubber.transcript.sentences import PLANNER_VERSION, build_source_sentences
+from dubber.transcript.sentences import PLANNER_VERSION, _TERMINAL_PUNCTUATION, build_source_sentences
 from dubber.transcript.timeline import build_speech_timeline
 from dubber.translation.block_builder import TranslationContextBlock, build_translation_context_blocks
 from dubber.translation.compressor import compress_segment_translation
@@ -586,17 +587,35 @@ def _boundary_selector(ctx: StageContext) -> Callable[[list[dict[str, object]], 
     def select(words: list[dict[str, object]], allowed: list[int], max_duration_ms: int) -> list[int]:
         if not allowed:
             return []
+        min_allowed = min(allowed)
+        max_allowed = max(allowed)
+        start_idx = min_allowed
+        while start_idx > 0 and min_allowed - start_idx < 50:
+            if str(words[start_idx - 1].get("text", "")).rstrip().endswith(_TERMINAL_PUNCTUATION):
+                break
+            start_idx -= 1
+        end_idx = max_allowed + 1
+        while end_idx < len(words) and end_idx - max_allowed < 50:
+            if str(words[end_idx - 1].get("text", "")).rstrip().endswith(_TERMINAL_PUNCTUATION):
+                break
+            end_idx += 1
+        sub_words = words[start_idx:end_idx]
         payload = {
             "instruction": "Choose only clause-ending word indices. Preserve every word and do not split a dependency, code identifier, or formula.",
             "max_duration_ms": max_duration_ms,
             "allowed_word_indices": allowed,
             "words": [
-                {"word_index": int(word.get("word_index", index)), "text": str(word.get("text", "")), "start_ms": word.get("start_ms"), "end_ms": word.get("end_ms")}
-                for index, word in enumerate(words)
+                {
+                    "word_index": int(word.get("word_index", start_idx + index)),
+                    "text": str(word.get("text", "")),
+                    "start_ms": word.get("start_ms"),
+                    "end_ms": word.get("end_ms"),
+                }
+                for index, word in enumerate(sub_words)
             ],
         }
         try:
-            result = asyncio.run(_request_structured_json(
+            result = asyncio.run(ctx.require_concurrency().run_llm(lambda: _request_structured_json(
                 ctx.require_llm_executor(),
                 "Select a grammatically complete clause boundary for sentence-first dubbing.",
                 minified_json(payload),
@@ -604,8 +623,9 @@ def _boundary_selector(ctx: StageContext) -> Callable[[list[dict[str, object]], 
                 response_name="semantic_boundary_output",
                 response_description="Validated word indices for a semantic clause boundary.",
                 flow="boundary",
-            ))
-        except (LLMStructuredOutputError, ValueError, TypeError, KeyError):
+            )))
+        except (LLMStructuredOutputError, ProviderRequestError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            logger.warning("LLM boundary selection failed: %s; falling back to heuristic", exc)
             return []
         indices = result.get("word_indices", [])
         confidence = float(result.get("confidence", 0.0))

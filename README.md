@@ -361,6 +361,7 @@ a firewall or VPN when the host is not on a trusted network.
 API endpoints additionally include:
 
 - `GET /api/meta`
+- `GET /api/provider-settings`
 - `GET /api/sources?root_id=0&path=<relative-directory>`
 - `POST /api/jobs/from-source`
 - `POST /api/jobs/from-url`
@@ -403,6 +404,27 @@ downloads time out after 60 minutes. Retrying a failed download requires a new j
 The same `domain` and `domain_profile` options as file-based jobs are accepted.
 Mock mode still downloads the real video; it only mocks pipeline providers.
 
+### Model and voice selection
+
+The new-job form lets you choose ASR, LLM and TTS models and a TTS voice.
+Model suggestions come from each configured provider's `GET /models`; model
+names can also be entered manually for aliases not advertised by the server.
+Voices come from the configured TTS server's `GET /voices`, grouped by
+`source: preset` and `source: cloned`. Use **Tải lại danh sách** after adding a
+cloned voice on the TTS server. This form selects saved clones; cloning audio
+and managing server voices remain on the TTS server.
+
+All three input APIs accept optional `asr_model`, `llm_model`, `tts_model` and
+`tts_voice` fields (JSON for trusted files/URLs, query parameters for uploads).
+Omitted fields retain the server configuration. Choices apply to the new job
+and are persisted in its resolved snapshot, so resume retains them even when
+the defaults change. Existing jobs and the server YAML are unchanged.
+
+`GET /api/provider-settings` returns defaults, model suggestions, voices and
+per-catalog errors. Provider credentials stay on the backend and are never
+returned to the browser. If a catalog is offline, the form reports it and
+retains the current selections; it does not switch to another voice.
+
 ### Studio editor
 
 The Studio uses a dark editing workspace with source/dubbed video switching,
@@ -416,6 +438,12 @@ Zoom is retained while polling. Cues whose aligned audio overflows its
 window are highlighted in red in the timeline, cue list and active editor, with
 the overflow duration shown even when a draft or stale audio is present.
 Raw synthesis duration and estimated script length do not trigger this highlight.
+
+While a job waits for manual TTS review, other cues can still be edited and
+saved in Studio, including cues whose speech overflows. Cues belonging to the
+active review are edited through the review decisions instead; the editor
+links to that review. Saving other cues preserves pending decisions, and
+regeneration stays blocked until the review is resolved.
 
 After a job completes, edit subtitle text and spoken text independently. **Lưu
 lời sửa** saves overrides to the job workspace; it does not change existing audio.

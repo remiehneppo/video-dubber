@@ -51,6 +51,10 @@ class RunOptions:
     crash_after_segments: int | None = None
     job_id: str | None = None
     review_workflow: bool = False
+    asr_model: str | None = None
+    llm_model: str | None = None
+    tts_model: str | None = None
+    tts_voice: str | None = None
 
 
 @dataclass(frozen=True)
@@ -97,6 +101,10 @@ class JobManager:
         config = replace(
             config,
             project=replace(config.project, domain=effective_domain, domain_profile=effective_profile),
+            asr_service=replace(config.asr_service, model=options.asr_model or config.asr_service.model),
+            llm_service=replace(config.llm_service, model=options.llm_model or config.llm_service.model),
+            tts_service=replace(config.tts_service, model=options.tts_model or config.tts_service.model,
+                                voice=options.tts_voice or config.tts_service.voice),
         )
         if options.provider_mode not in {"mock", "openai_compatible"}:
             raise ValueError(f"Unsupported provider-mode: {options.provider_mode}")

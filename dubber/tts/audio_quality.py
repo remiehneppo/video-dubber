@@ -284,3 +284,56 @@ def _internal_silence_runs(
     if run_start is not None:
         runs.append((run_start * window_frames, min(total_frames, (voiced_indexes[-1] + 1) * window_frames)))
     return runs
+
+
+def compact_internal_pauses_to_fit(
+    audio_path: Path,
+    target_duration_ms: int,
+    *,
+    silence_rms_threshold: int = 120,
+    min_pause_ms: int = 160,
+    keep_pause_ms: int = 90,
+) -> bool:
+    """Gently compact internal micro-pauses (>min_pause_ms down toward keep_pause_ms) to fit target_duration_ms."""
+    samples, sample_rate, channels, frame_count = _read_pcm16_samples(audio_path)
+    if not samples or sample_rate <= 0 or channels <= 0:
+        return False
+    current_duration_ms = int(frame_count * 1000 / sample_rate)
+    excess_ms = current_duration_ms - int(target_duration_ms)
+    if excess_ms <= 0:
+        return False
+
+    runs = _internal_silence_runs(
+        samples,
+        sample_rate=sample_rate,
+        channels=channels,
+        silence_threshold=silence_rms_threshold,
+    )
+    min_pause_frames = max(1, int(sample_rate * max(keep_pause_ms, min_pause_ms) / 1000))
+    keep_pause_frames = max(1, int(sample_rate * max(20, keep_pause_ms) / 1000))
+    eligible = [(s, e) for s, e in runs if (e - s) >= min_pause_frames and (e - s) > keep_pause_frames]
+    if not eligible:
+        return False
+
+    total_removable_frames = sum((e - s) - keep_pause_frames for s, e in eligible)
+    needed_frames = max(1, int(sample_rate * excess_ms / 1000))
+    trim_fraction = min(1.0, needed_frames / max(1, total_removable_frames))
+
+    compacted: list[int] = []
+    cursor_frame = 0
+    changed = False
+    for start_frame, end_frame in eligible:
+        removable = (end_frame - start_frame) - keep_pause_frames
+        remove_frames = int(round(removable * trim_fraction))
+        if remove_frames <= 0:
+            continue
+        retained_frames = max(keep_pause_frames, (end_frame - start_frame) - remove_frames)
+        compacted.extend(samples[cursor_frame * channels:(start_frame + retained_frames) * channels])
+        cursor_frame = end_frame
+        changed = True
+
+    if not changed:
+        return False
+    compacted.extend(samples[cursor_frame * channels:])
+    _write_pcm16_samples(audio_path, compacted, sample_rate=sample_rate, channels=channels)
+    return True

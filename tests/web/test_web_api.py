@@ -361,6 +361,7 @@ def test_web_api_accepts_raw_video_upload_and_queues_job(tmp_path: Path, monkeyp
         domain_profile: str | None,
         glossary_review: bool,
         config_path: Path | None,
+        selection=None,
     ) -> None:
         queued.update({
             "workspace": workspace_arg,
@@ -612,6 +613,7 @@ def test_web_api_queues_job_from_trusted_video_without_upload(tmp_path: Path, mo
         domain_profile: str | None,
         glossary_review: bool,
         config_path: Path | None,
+        selection=None,
     ) -> None:
         queued.update({
             "workspace": workspace_arg,

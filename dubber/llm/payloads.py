@@ -19,11 +19,16 @@ def compact_glossary_segment(segment: Mapping[str, Any]) -> dict[str, object]:
 
 
 def compact_translation_target(segment: Mapping[str, Any]) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "segment_id": str(segment.get("segment_id", "")),
         "source_text": str(segment.get("source_text", "")),
         "duration_ms": int(segment.get("duration_ms", 0)),
     }
+    if segment.get("target_syllables") is not None:
+        payload["target_syllables"] = int(segment["target_syllables"])
+    if segment.get("max_syllables") is not None:
+        payload["max_syllables"] = int(segment["max_syllables"])
+    return payload
 
 
 def compact_translation_context(segment: Mapping[str, Any]) -> dict[str, str]:

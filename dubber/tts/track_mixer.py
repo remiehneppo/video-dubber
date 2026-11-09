@@ -4,6 +4,7 @@ import logging
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+import wave
 
 from dubber.core.paths import WorkspacePaths
 from dubber.providers.ffmpeg import FFmpegAdapter
@@ -19,6 +20,7 @@ def assemble_commentary_track(
     tts_segments: list[dict[str, Any]],
     output_audio: Path,
     max_speedup_ratio: float = 1.3,
+    engine: str = "ffmpeg",
 ) -> None:
     if not tts_segments:
         raise ValueError("tts_segments must not be empty")
@@ -60,6 +62,9 @@ def assemble_commentary_track(
                     audio_path,
                     mixed_audio_path,
                 )
+        if engine == "numpy":
+            inputs.append((mixed_audio_path, start_ms))
+            continue
         normalized_audio_path = _loudness_normalized_path(mixed_audio_path)
         if (
             not normalized_audio_path.exists()
@@ -71,7 +76,88 @@ def assemble_commentary_track(
                 ffmpeg.normalize_loudness(mixed_audio_path, temporary_audio)
                 temporary_audio.replace(normalized_audio_path)
         inputs.append((normalized_audio_path, start_ms))
-    ffmpeg.assemble_commentary_track(inputs, output_audio)
+    if engine == "numpy":
+        assemble_commentary_track_numpy(inputs, output_audio)
+    else:
+        ffmpeg.assemble_commentary_track(inputs, output_audio)
+
+
+def assemble_commentary_track_numpy(
+    segments: list[tuple[Path, int]],
+    output_audio: Path,
+    *,
+    sample_rate: int = 44100,
+    normalize_rms: bool = True,
+    target_rms_dbfs: float = -18.0,
+    max_gain_db: float = 12.0,
+    fade_ms: int = 8,
+) -> None:
+    """In-memory NumPy DSP track assembler with active-speech RMS normalization and cosine fades."""
+    if not segments:
+        raise ValueError("segments must not be empty")
+    import numpy as np
+
+    loaded: list[tuple[np.ndarray, int]] = []
+    max_end_sample = 1
+    target_rms = float(10.0 ** (target_rms_dbfs / 20.0))
+    max_gain = float(10.0 ** (max_gain_db / 20.0))
+    fade_samples = max(0, int(sample_rate * fade_ms / 1000))
+
+    for wav_path, start_ms in segments:
+        mono = _read_pcm16_resampled_float32(wav_path, target_sr=sample_rate, np=np)
+        if mono.size == 0:
+            continue
+        if normalize_rms:
+            active = mono[np.abs(mono) > 0.012]
+            if active.size > 0:
+                rms = float(np.sqrt(np.mean(active * active)))
+                gain = min(max_gain, target_rms / max(1e-5, rms))
+                mono = mono * gain
+        if fade_samples > 0 and mono.size > 2 * fade_samples:
+            ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_samples, dtype=np.float32)))
+            mono = mono.copy()
+            mono[:fade_samples] *= ramp
+            mono[-fade_samples:] *= ramp[::-1]
+        start_sample = max(0, round(start_ms * sample_rate / 1000))
+        max_end_sample = max(max_end_sample, start_sample + mono.size)
+        loaded.append((mono, start_sample))
+
+    master = np.zeros(max_end_sample, dtype=np.float32)
+    for mono, start_sample in loaded:
+        master[start_sample:start_sample + mono.size] += mono
+
+    peak = float(np.max(np.abs(master))) if master.size else 0.0
+    if peak > 0.891:
+        master = np.tanh(master / 0.891) * 0.891
+
+    pcm16 = np.clip(np.rint(master * 32767.0), -32768, 32767).astype("<i2")
+    output_audio.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(output_audio), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm16.tobytes())
+
+
+def _read_pcm16_resampled_float32(wav_path: Path, *, target_sr: int, np) -> Any:
+    with wave.open(str(wav_path), "rb") as wf:
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        src_sr = wf.getframerate()
+        nframes = wf.getnframes()
+        raw = wf.readframes(nframes)
+    if sampwidth != 2 or src_sr <= 0 or nframes <= 0:
+        return np.empty(0, dtype=np.float32)
+    pcm = np.frombuffer(raw, dtype="<i2")
+    if channels > 1:
+        pcm = pcm.reshape(-1, channels).mean(axis=1)
+    mono = pcm.astype(np.float32) / 32768.0
+    if src_sr == target_sr:
+        return mono
+    out_len = max(1, round(mono.size * target_sr / src_sr))
+    x_old = np.linspace(0.0, 1.0, mono.size, endpoint=False)
+    x_new = np.linspace(0.0, 1.0, out_len, endpoint=False)
+    return np.interp(x_new, x_old, mono).astype(np.float32)
 
 
 def _loudness_normalized_path(audio_path: Path) -> Path:

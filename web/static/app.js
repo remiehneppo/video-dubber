@@ -5,6 +5,7 @@ const state = {
   selectedSource: null, sourcesConfigured: false
 };
 const STAGES = {job_init: "Khởi tạo", audio_extract: "Tách âm thanh", vad: "Phát hiện giọng nói", asr: "Nhận dạng", glossary: "Thuật ngữ", translation: "Dịch", tts: "Tạo giọng", mixing: "Phối âm"};
+const PROVIDER_FIELDS = ["asr_model", "llm_model", "tts_model", "tts_voice"];
 Object.assign(state, {route: "", epoch: 0, dirty: false, busy: false, queued: new Map(), reviewJob: null, reviewBaseline: null, cueDrafts: new Map()});
 const labels = {
   paused: "Đã tạm dừng", pause_requested: "Đang tạm dừng", pending: "Đang chờ", running: "Đang chạy", waiting_review: "Cần duyệt",
@@ -66,6 +67,7 @@ async function route() {
   } else {
     const view = hash.slice(1);
     showView(Object.hasOwn(titles, view) ? view : "jobs");
+    if (view === "new-job" && !state.providerSettingsLoaded) loadProviderSettings();
     if (view === "review") renderReviewSelector(false);
   }
   document.getElementById("page-title").setAttribute("tabindex", "-1");
@@ -108,6 +110,63 @@ function bindUpload() {
   });
   input.addEventListener("change", () => input.files[0] && showSelectedFile(input.files[0]));
   document.getElementById("new-job-form").addEventListener("submit", submitJob);
+  document.getElementById("reload-provider-settings").addEventListener("click", loadProviderSettings);
+  document.getElementById("tts-voice").addEventListener("change", showVoiceDescription);
+}
+
+function showVoiceDescription() {
+  const selected = document.getElementById("tts-voice").value;
+  const voice = (state.providerVoices || []).find(voice => voice.id === selected);
+  document.getElementById("tts-voice-description").textContent = voice
+    ? `${voice.source === "cloned" ? "Giọng clone" : "Giọng có sẵn"}: ${voice.name}${voice.description ? ` — ${voice.description}` : ""}`
+    : selected ? `Giọng đã chọn: ${selected}. Chưa xác nhận được trong danh sách server; hãy tải lại để kiểm tra.`
+      : "Dùng giọng mặc định trong cấu hình máy chủ. Giọng clone đã lưu sẽ xuất hiện trong danh sách khi tải lại.";
+}
+
+async function loadProviderSettings() {
+  if (state.providerSettingsLoading) return;
+  state.providerSettingsLoading = true;
+  const button = document.getElementById("reload-provider-settings");
+  const status = document.getElementById("provider-settings-status");
+  button.disabled = true;
+  status.textContent = "Đang lấy model và giọng đọc từ server…";
+  try {
+    const data = await api("/api/provider-settings");
+    for (const kind of ["asr", "llm", "tts"]) {
+      const input = document.getElementById(`${kind}-model`);
+      if (!state.providerSettingsLoaded && !input.value) input.value = data.defaults[`${kind}_model`] || "";
+      input.defaultValue = data.defaults[`${kind}_model`] || "";
+      document.getElementById(`${kind}-models`).replaceChildren(...(data.models[kind] || []).map(id => new Option(id, id)));
+    }
+    const select = document.getElementById("tts-voice");
+    const wanted = select.value || data.defaults.tts_voice;
+    state.providerVoices = data.voices;
+    const hasDefault = data.voices.some(voice => voice.id === data.defaults.tts_voice);
+    select.replaceChildren(new Option(`Mặc định trên máy chủ (${data.defaults.tts_voice || "chưa đặt"})`, "", !hasDefault));
+    for (const [source, label] of [["preset", "Giọng có sẵn"], ["cloned", "Giọng clone"]]) {
+      const group = document.createElement("optgroup");
+      group.label = label;
+      for (const voice of data.voices.filter(voice => voice.source === source)) {
+        group.append(new Option(voice.name, voice.id, voice.id === data.defaults.tts_voice));
+      }
+      if (group.children.length) select.append(group);
+    }
+    if (wanted && !data.voices.some(voice => voice.id === wanted)) {
+      select.append(new Option(`${wanted} — chưa xác nhận từ server`, wanted));
+    }
+    select.value = wanted || "";
+    showVoiceDescription();
+    const labels = {asr_models: "Model ASR", llm_models: "Model LLM", tts_models: "Model TTS", tts_voices: "Giọng TTS"};
+    const errors = Object.entries(data.errors).map(([key, message]) => `${labels[key]}: ${message}`);
+    const presets = data.voices.filter(voice => voice.source === "preset").length;
+    status.textContent = errors.length ? errors.join(" · ") : `Đã tải ${presets} giọng có sẵn và ${data.voices.length - presets} giọng clone.`;
+    state.providerSettingsLoaded = true;
+  } catch (error) {
+    status.textContent = `${error.message}. Có thể dùng cấu hình mặc định hoặc tải lại danh sách.`;
+  } finally {
+    state.providerSettingsLoading = false;
+    button.disabled = false;
+  }
 }
 
 function showSelectedFile(file) {
@@ -205,6 +264,7 @@ async function submitJob(event) {
   const glossaryReview = document.getElementById("glossary-review").checked;
   const domain = document.getElementById("domain").value.trim();
   const profile = document.getElementById("domain-profile").value.trim();
+  const providerSelection = Object.fromEntries(PROVIDER_FIELDS.map(name => [name, document.getElementById(name.replace("_", "-")).value.trim() || null]));
 
   button.disabled = true;
   status.textContent = state.sourceMode === "host"
@@ -219,6 +279,7 @@ async function submitJob(event) {
         body: JSON.stringify({
           url: videoUrl, provider_mode: providerMode, domain: domain || null,
           domain_profile: profile || null, glossary_review: glossaryReview,
+          ...providerSelection,
         }),
       });
     } else if (state.sourceMode === "host") {
@@ -232,6 +293,7 @@ async function submitJob(event) {
           domain: domain || null,
           domain_profile: profile || null,
           glossary_review: glossaryReview,
+          ...providerSelection,
         }),
       });
     } else {
@@ -242,6 +304,7 @@ async function submitJob(event) {
       });
       if (domain) params.set("domain", domain);
       if (profile) params.set("domain_profile", profile);
+      for (const [name, value] of Object.entries(providerSelection)) if (value) params.set(name, value);
       result = await api(`/api/jobs?${params}`, {
         method: "POST",
         headers: { "content-type": file.type || "application/octet-stream" },
@@ -250,6 +313,7 @@ async function submitJob(event) {
     }
     toast(`Đã xếp hàng ${result.job_id}`);
     event.target.reset();
+    showVoiceDescription();
     state.selectedSource = null;
     document.getElementById("source-selection").className = "source-selection";
     document.getElementById("source-selection").textContent = "Chưa chọn video trên host.";

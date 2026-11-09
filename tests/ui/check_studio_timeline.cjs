@@ -9,6 +9,7 @@ const { chromium } = require("playwright-core");
   try {
     const page = await browser.newPage({viewport: {width: 1440, height: 1050}});
     const errors = [];
+    let ttsReviewPending = false;
     page.on("pageerror", error => errors.push(error.message));
     const job = {job_id: "job_timeline", video_name: "Timeline fixture", status: "completed", stages: {}, updated_at: "2026-10-27T00:00:00Z", has_output: false};
     const cues = [
@@ -25,7 +26,7 @@ const { chromium } = require("playwright-core");
         "/api/jobs": {jobs: [job]},
         "/api/batches": {batches: []},
         "/api/jobs/job_timeline": job,
-        "/api/jobs/job_timeline/editor": {job_id: job.job_id, revision: "fixture", cues, editable: true, provider_mode: "mock", stale_count: 1, downloads: {}, output_revision: "0", workflow: {enabled: false}},
+        "/api/jobs/job_timeline/editor": {job_id: job.job_id, revision: "fixture", cues, editable: true, tts_review_pending: ttsReviewPending, provider_mode: "mock", stale_count: 1, downloads: {}, output_revision: "0", workflow: {enabled: false}},
         "/api/jobs/job_timeline/workflow": {enabled: false},
       };
       await route.fulfill({status: Object.hasOwn(responses, path) ? 200 : 404, json: responses[path] || {detail: "Fixture media is not loaded"}});
@@ -49,6 +50,30 @@ const { chromium } = require("playwright-core");
     assert.match(await page.locator("#studio-timing-warning").innerText(), /audio cũ/);
     assert(await page.locator(".studio-cue.overflow .studio-overflow-badge").isVisible());
     assert.match(await page.locator(".studio-cue.overflow").innerText(), /Nháp chưa lưu/);
+
+    ttsReviewPending = true;
+    job.status = "waiting_review";
+    job.review_kind = "tts";
+    job.stages.tts = {status: "waiting_review"};
+    cues.push({...cues[3], cue_id: "cue_review_locked", start_ms: 400000, end_ms: 402000, editable: false});
+    await page.evaluate(() => loadJob("job_timeline", false, true));
+    assert(await page.locator("#studio-regenerate").isDisabled(), "Do not regenerate while manual TTS review is pending");
+    assert(await page.locator("#studio-spoken").isEnabled(), "Completed overflow cue should remain editable");
+    await page.locator('[data-cue="cue_review_locked"]').click();
+    assert(await page.locator("#studio-spoken").isDisabled());
+    assert(await page.locator("#studio-display").isDisabled());
+    assert(await page.locator("#studio-open-review").isVisible());
+    assert.match(await page.locator("#studio-open-review").getAttribute("href"), /job_timeline\/review$/);
+    await page.locator('[data-cue="cue_overflow"]').click();
+    assert(await page.locator("#studio-spoken").isEnabled());
+    assert(await page.locator("#studio-save").isEnabled());
+    assert.equal(await page.locator("#studio-spoken").inputValue(), "Nháp lời đọc đang chỉnh");
+    ttsReviewPending = false;
+    job.status = "completed";
+    delete job.review_kind;
+    delete job.stages.tts;
+    cues.pop();
+    await page.evaluate(() => loadJob("job_timeline", false, true));
 
     const initialWidth = await short.evaluate(button => button.getBoundingClientRect().width);
     for (let i = 0; i < 7; i++) await page.getByRole("button", {name: "Phóng to timeline", exact: true}).click();
