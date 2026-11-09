@@ -37,6 +37,9 @@ textarea::placeholder {
 .studio-timeline-controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:14px;font-size:12px}.studio-timeline-controls output{min-width:38px;text-align:center;font-family:var(--mono)}.studio-timeline-controls .button{min-height:36px;min-width:36px}.studio-timeline-scroll{margin:0 14px 14px;max-width:calc(100% - 28px);overflow-x:auto;overscroll-behavior-x:contain}.studio-timeline-scroll .studio-timeline{margin:0;min-width:100%;height:60px}.studio-timeline-scroll .studio-timeline button{height:34px;white-space:nowrap;position:absolute;z-index:2}
 .studio-timeline{position:relative}
 .studio-waveform-canvas{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;opacity:0.35;z-index:1}
+.cue-handle-left,.cue-handle-right{position:absolute;top:0;bottom:0;width:6px;cursor:ew-resize;z-index:4}
+.cue-handle-left{left:0;border-left:2px solid var(--blue)}
+.cue-handle-right{right:0;border-right:2px solid var(--blue)}
 .studio-pacing-meter{display:flex;align-items:center;gap:10px;margin:10px 0;padding:8px 10px;background:var(--surface-strong);border-radius:6px;font:12px/1.4 var(--mono)}
 .studio-pacing-meter .badge{font-size:11px}
 .studio-pacing-meter .button{min-height:28px;padding:2px 8px;font-size:11px;margin-left:auto}

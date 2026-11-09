@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import re
 from typing import Any
@@ -78,34 +78,26 @@ def shorten_vietnamese_for_budget(
     if max_syllables is not None and count_vietnamese_syllables(original) <= max_syllables:
         return original
 
-    candidate = original
-    for old, new in CONCISE_REPLACEMENTS:
-        if max_syllables is not None and count_vietnamese_syllables(candidate) <= max_syllables:
-            break
-        updated = " ".join(candidate.replace(old, new).split()).strip()
-        if updated and _preserves_constraints(
-            source_text,
-            original,
-            updated,
-            protected_spans=protected_spans,
-            glossary_terms=glossary_terms,
-            used_terms=used_terms,
-        ):
-            candidate = updated
+    def apply_substitutions(candidate: str, replacements: Iterable[tuple[str, str]]) -> str:
+        for old, new in replacements:
+            if max_syllables is not None and count_vietnamese_syllables(candidate) <= max_syllables:
+                break
+            if old not in candidate:
+                continue
+            updated = " ".join(candidate.replace(old, new).split()).strip()
+            if updated and _preserves_constraints(
+                source_text,
+                original,
+                updated,
+                protected_spans=protected_spans,
+                glossary_terms=glossary_terms,
+                used_terms=used_terms,
+            ):
+                candidate = updated
+        return candidate
 
-    for phrase in FILLER_PHRASES:
-        if max_syllables is not None and count_vietnamese_syllables(candidate) <= max_syllables:
-            break
-        updated = " ".join(candidate.replace(phrase, "").split()).strip()
-        if updated and _preserves_constraints(
-            source_text,
-            original,
-            updated,
-            protected_spans=protected_spans,
-            glossary_terms=glossary_terms,
-            used_terms=used_terms,
-        ):
-            candidate = updated
+    candidate = apply_substitutions(original, CONCISE_REPLACEMENTS)
+    candidate = apply_substitutions(candidate, ((phrase, "") for phrase in FILLER_PHRASES))
 
     candidate = re.sub(r"\s+([,.;:!?])", r"\1", candidate).strip()
     if candidate and candidate[0].islower() and original[0].isupper():

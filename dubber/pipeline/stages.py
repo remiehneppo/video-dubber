@@ -61,6 +61,7 @@ from dubber.tts.segment_producer import (
 from dubber.tts.track_mixer import assemble_commentary_track
 from dubber.transcript.segmentation import build_transcript_segments
 from dubber.transcript.cues import build_dubbing_cues
+from dubber.transcript.syllables import compute_syllable_budget
 from dubber.transcript.normalization import (
     attach_source_normalization_suggestions,
     build_word_timeline,
@@ -192,6 +193,7 @@ def _translation_system_prompt(
         f"{spoken_text_guidance}"
         "FINAL CHECK:\n"
         "- Keep display_text concise enough for the segment duration when possible, but never drop technical meaning merely to shorten it.\n"
+        "- When max_syllables is specified in target_segments, aim for natural phrasing within that syllable budget.\n"
         "- List only glossary original terms actually used in used_terms. Report uncertainty, missing context, or timing risk in translation_warnings; otherwise use an empty array.\n"
         "- Before responding, verify meaning, terminology, and protected spans."
         f"{retry_text}"
@@ -1564,6 +1566,7 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
         spans = detect_protected_spans(str(unit.get("source_text", "")), profile)
         semantic_protected_spans[semantic_unit_id] = spans
         unit["protected_spans"] = [span.to_dict() for span in spans]
+        unit_budget = compute_syllable_budget(int(unit["duration_ms"]))
         semantic_segments.append(
             {
                 "segment_id": semantic_unit_id,
@@ -1572,6 +1575,8 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
                 "start_ms": unit["start_ms"],
                 "end_ms": unit["end_ms"],
                 "duration_ms": unit["duration_ms"],
+                "target_syllables": unit_budget.target_syllables,
+                "max_syllables": unit_budget.max_syllables,
                 "parent_segment_ids": unit["parent_segment_ids"],
                 "source_text_raw": unit["source_text_raw"],
                 "normalization_edits": unit["normalization_edits"],

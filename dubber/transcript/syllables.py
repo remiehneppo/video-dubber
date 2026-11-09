@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from dataclasses import asdict, dataclass
 import math
 import re
+from typing import Any
 
 _TOKEN_RE = re.compile(r"[A-Za-zÀ-ỹ0-9]+(?:\.[A-Za-z0-9]+)*", re.UNICODE)
 _DIGIT_GROUP_RE = re.compile(r"\d+")
@@ -9,6 +11,21 @@ _VIETNAMESE_VOWEL_GROUP_RE = re.compile(
     r"[aăâeêiíoôơuưyàằầèềìòồờùừỳảẳẩẻểỉỏổởủửỷãẵẫẽễĩõỗỡũữỹạặậẹệịọộợụựỵ]+",
     re.IGNORECASE,
 )
+
+
+@dataclass(frozen=True)
+class SyllableBudget:
+    available_silence_ms: int
+    effective_window_ms: int
+    target_syllables: int
+    max_syllables: int
+    target_sps: float
+
+    def to_dict(self) -> dict[str, int | float]:
+        return asdict(self)
+
+    def __getitem__(self, item: str) -> Any:
+        return getattr(self, item)
 
 
 def count_vietnamese_syllables(text: str) -> int:
@@ -58,7 +75,7 @@ def compute_syllable_budget(
     max_speedup: float = 1.2,
     max_borrow_silence_ms: int = 1200,
     reserve_ms: int = 120,
-) -> dict[str, int | float]:
+) -> SyllableBudget:
     """Compute available window and Vietnamese syllable budgets for an isochronous dubbing cue."""
     safe_duration_ms = max(1, int(duration_ms))
     usable_silence_ms = max(0, min(int(max_borrow_silence_ms), int(free_silence_after_ms) - max(0, int(reserve_ms))))
@@ -66,10 +83,10 @@ def compute_syllable_budget(
     window_sec = effective_window_ms / 1000.0
     target_syllables = max(1, round(window_sec * max(1.0, float(sps))))
     max_syllables = max(target_syllables, math.floor(window_sec * max(1.0, float(sps)) * max(1.0, float(max_speedup))))
-    return {
-        "available_silence_ms": usable_silence_ms,
-        "effective_window_ms": effective_window_ms,
-        "target_syllables": int(target_syllables),
-        "max_syllables": int(max_syllables),
-        "target_sps": round(float(sps), 2),
-    }
+    return SyllableBudget(
+        available_silence_ms=int(usable_silence_ms),
+        effective_window_ms=int(effective_window_ms),
+        target_syllables=int(target_syllables),
+        max_syllables=int(max_syllables),
+        target_sps=round(float(sps), 2),
+    )

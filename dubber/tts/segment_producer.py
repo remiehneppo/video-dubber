@@ -13,7 +13,13 @@ from dubber.domain.profiles import protected_translation_errors
 from dubber.providers.factory import ProviderBundle
 from dubber.providers.ffmpeg import FFmpegAdapter
 from dubber.tts.aligner import apply_time_stretch
-from dubber.tts.audio_quality import TTSQualityReport, analyze_tts_wav, compact_excessive_internal_silence, trim_edge_silence
+from dubber.tts.audio_quality import (
+    TTSQualityReport,
+    analyze_tts_wav,
+    compact_excessive_internal_silence,
+    compact_internal_pauses_to_fit,
+    trim_edge_silence,
+)
 from dubber.tts.clause_builder import build_tts_clauses
 from dubber.tts.duration_planner import plan_segment_duration
 from dubber.tts.mock import synthesize_silence_wav, synthesize_tone_wav
@@ -440,6 +446,26 @@ async def produce_provider_tts_segment(
 
         assert last_report is not None
         available_ms = orig_ms + overflow_budget_ms
+        if tts_duration_ms > available_ms:
+            if compact_internal_pauses_to_fit(
+                raw_audio_path,
+                target_duration_ms=available_ms,
+                silence_rms_threshold=silence_rms_threshold,
+            ):
+                last_report = analyze_tts_wav(
+                    raw_audio_path,
+                    min_rms=min_rms,
+                    silence_rms_threshold=silence_rms_threshold,
+                    max_edge_silence_ms=max_edge_silence_ms,
+                    max_internal_silence_ms=max_internal_silence_ms,
+                    clipping_peak_threshold=clipping_peak_threshold,
+                    max_clipped_sample_ratio=max_clipped_sample_ratio,
+                )
+                tts_duration_ms = last_report.duration_ms or tts_duration_ms
+                provider_metadata = {
+                    **provider_metadata,
+                    "micro_pauses_compacted": True,
+                }
         required_speedup_ratio = max(1.0, tts_duration_ms / available_ms)
         if required_speedup_ratio <= max_speedup_ratio:
             return _align_segment(

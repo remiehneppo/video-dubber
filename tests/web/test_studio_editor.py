@@ -211,3 +211,15 @@ def test_editor_v2_timing_overrides_peaks_and_shorten(completed_job):
     invalid_update = {**timing_update, "start_ms": 1000, "end_ms": 500}
     bad_resp = client.put(base + "/editor", json={"revision": after_timing["revision"], "cues": [invalid_update]})
     assert bad_resp.status_code == 400
+
+    # 5. Text-only update must preserve prior timing override
+    text_only_update = {
+        "cue_id": cue["cue_id"],
+        "display_text": "Updated text only.",
+        "spoken_text": "Updated text only.",
+    }
+    preserved_resp = client.put(base + "/editor", json={"revision": after_timing["revision"], "cues": [text_only_update]})
+    assert preserved_resp.status_code == 200
+    preserved_cue = next(c for c in preserved_resp.json()["cues"] if c["cue_id"] == cue["cue_id"])
+    assert preserved_cue["start_ms"] == 50
+    assert preserved_cue["spoken_text"] == "Updated text only."

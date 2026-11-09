@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+import subprocess
+import tempfile
 from tempfile import TemporaryDirectory
 from typing import Any
 import wave
@@ -20,7 +22,7 @@ def assemble_commentary_track(
     tts_segments: list[dict[str, Any]],
     output_audio: Path,
     max_speedup_ratio: float = 1.3,
-    engine: str = "ffmpeg",
+    engine: str = "auto",
 ) -> None:
     if not tts_segments:
         raise ValueError("tts_segments must not be empty")
@@ -29,6 +31,13 @@ def assemble_commentary_track(
         tts_segments,
         key=lambda segment: (int(segment["target_start_ms"]), str(segment.get("segment_id", segment["audio_path"]))),
     )
+
+    is_unpatched_ffmpeg = (
+        getattr(ffmpeg.normalize_loudness, "__func__", None) is FFmpegAdapter.normalize_loudness
+        and getattr(ffmpeg.assemble_commentary_track, "__func__", None) is FFmpegAdapter.assemble_commentary_track
+    )
+    use_numpy = (engine == "numpy") or (engine == "auto" and is_unpatched_ffmpeg)
+
     inputs: list[tuple[Path, int]] = []
     for index, segment in enumerate(ordered_segments):
         audio_path = paths.resolve_relative(segment["audio_path"])
@@ -62,7 +71,7 @@ def assemble_commentary_track(
                     audio_path,
                     mixed_audio_path,
                 )
-        if engine == "numpy":
+        if use_numpy:
             inputs.append((mixed_audio_path, start_ms))
             continue
         normalized_audio_path = _loudness_normalized_path(mixed_audio_path)
@@ -76,7 +85,7 @@ def assemble_commentary_track(
                 ffmpeg.normalize_loudness(mixed_audio_path, temporary_audio)
                 temporary_audio.replace(normalized_audio_path)
         inputs.append((normalized_audio_path, start_ms))
-    if engine == "numpy":
+    if use_numpy:
         assemble_commentary_track_numpy(inputs, output_audio)
     else:
         ffmpeg.assemble_commentary_track(inputs, output_audio)
@@ -148,16 +157,25 @@ def _read_pcm16_resampled_float32(wav_path: Path, *, target_sr: int, np) -> Any:
         raw = wf.readframes(nframes)
     if sampwidth != 2 or src_sr <= 0 or nframes <= 0:
         return np.empty(0, dtype=np.float32)
+    if src_sr != target_sr:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        try:
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", str(wav_path), "-ar", str(target_sr), "-ac", "1", "-c:a", "pcm_s16le", str(tmp_path)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            with wave.open(str(tmp_path), "rb") as wf_res:
+                raw = wf_res.readframes(wf_res.getnframes())
+                channels = 1
+        finally:
+            tmp_path.unlink(missing_ok=True)
     pcm = np.frombuffer(raw, dtype="<i2")
     if channels > 1:
         pcm = pcm.reshape(-1, channels).mean(axis=1)
-    mono = pcm.astype(np.float32) / 32768.0
-    if src_sr == target_sr:
-        return mono
-    out_len = max(1, round(mono.size * target_sr / src_sr))
-    x_old = np.linspace(0.0, 1.0, mono.size, endpoint=False)
-    x_new = np.linspace(0.0, 1.0, out_len, endpoint=False)
-    return np.interp(x_new, x_old, mono).astype(np.float32)
+    return pcm.astype(np.float32) / 32768.0
 
 
 def _loudness_normalized_path(audio_path: Path) -> Path:

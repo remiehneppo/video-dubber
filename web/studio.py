@@ -240,24 +240,39 @@ def register_studio_routes(app: FastAPI, workspace: Path, resolve_job, manager_f
                 errors += protected_translation_errors(cue.get("source_text", ""), edit.spoken_text, cue.get("protected_spans", []))
                 if errors:
                     raise HTTPException(400, {"cue_id": edit.cue_id, "errors": errors})
-                if edit.start_ms is not None or edit.end_ms is not None:
-                    c_idx = next(i for i, c in enumerate(editor["cues"]) if c["cue_id"] == edit.cue_id)
-                    s_ms = edit.start_ms if edit.start_ms is not None else int(cue["start_ms"])
-                    e_ms = edit.end_ms if edit.end_ms is not None else int(cue["end_ms"])
-                    if e_ms <= s_ms or s_ms < 0:
-                        raise HTTPException(400, f"Invalid timing {s_ms} -> {e_ms} for cue {edit.cue_id}")
-                    if c_idx > 0:
-                        prev_end = int(editor["cues"][c_idx - 1]["end_ms"])
-                        if s_ms < prev_end:
-                            raise HTTPException(400, f"Cue {edit.cue_id} start_ms overlaps previous cue ({s_ms} < {prev_end})")
-                    if c_idx + 1 < len(editor["cues"]):
-                        next_start = int(editor["cues"][c_idx + 1]["start_ms"])
-                        if e_ms > next_start:
-                            raise HTTPException(400, f"Cue {edit.cue_id} end_ms overlaps next cue ({e_ms} > {next_start})")
+            new_timings: list[tuple[str, int, int]] = []
+            for c in editor["cues"]:
+                e_match = next((e for e in payload.cues if e.cue_id == c["cue_id"]), None)
+                s_val = e_match.start_ms if e_match and e_match.start_ms is not None else int(c["start_ms"])
+                e_val = e_match.end_ms if e_match and e_match.end_ms is not None else int(c["end_ms"])
+                new_timings.append((c["cue_id"], s_val, e_val))
+
+            for idx, (cid, s_ms, e_ms) in enumerate(new_timings):
+                if e_ms <= s_ms or s_ms < 0:
+                    raise HTTPException(400, f"Invalid timing {s_ms} -> {e_ms} for cue {cid}")
+                if idx > 0:
+                    prev_cid, _, prev_e = new_timings[idx - 1]
+                    if s_ms < prev_e:
+                        raise HTTPException(400, f"Cue {cid} start_ms overlaps previous cue ({s_ms} < {prev_e})")
+
             checksum = cue_set_checksum(_base_cues(paths))
             overrides = load_tts_interactive_overrides(paths, expected_cue_set_checksum=checksum)
             for edit in payload.cues:
-                overrides[edit.cue_id] = {**edit.model_dump(), "action": "edit", "updated_at": utc_now_iso()}
+                prev_override = overrides.get(edit.cue_id, {})
+                record: dict[str, object] = {
+                    "cue_id": edit.cue_id,
+                    "display_text": edit.display_text,
+                    "spoken_text": edit.spoken_text,
+                    "action": "edit",
+                    "updated_at": utc_now_iso(),
+                }
+                eff_s = edit.start_ms if edit.start_ms is not None else prev_override.get("start_ms")
+                eff_e = edit.end_ms if edit.end_ms is not None else prev_override.get("end_ms")
+                if eff_s is not None:
+                    record["start_ms"] = int(eff_s)
+                if eff_e is not None:
+                    record["end_ms"] = int(eff_e)
+                overrides[edit.cue_id] = record
             write_json_atomic(paths.artifact_path(OVERRIDES_FILENAME), {
                 "schema_version": "2.0", "cue_set_checksum": checksum, "overrides": overrides,
             })

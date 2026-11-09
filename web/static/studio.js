@@ -36,7 +36,7 @@ const Studio = (() => {
       el("job-detail").insertBefore(root, el("job-detail").querySelector(".job-layout"));
       root.innerHTML = `<div class="studio-heading"><div><h3>Biên tập lồng tiếng</h3><p id="studio-state"></p></div><div class="studio-buttons"><button class="button" id="studio-save">Lưu lời sửa</button><button class="button primary" id="studio-regenerate">Tạo lại phần đã sửa</button></div></div>
         <div class="studio-grid"><div class="studio-media panel"><div class="studio-toolbar"><label>Nghe và xem<select id="studio-track" aria-label="Chọn video nguồn hoặc bản lồng tiếng"><option value="source">Video nguồn</option><option value="output">Bản lồng tiếng hiện tại</option></select></label><span id="studio-provider" class="badge"></span></div><div style="position:relative"><video controls preload="metadata" id="studio-video" aria-label="Video đang biên tập"></video><div id="studio-subtitle-overlay" class="studio-subtitle-overlay" hidden></div></div><p id="studio-media-status" role="status"></p><div class="studio-timeline-controls" role="group" aria-label="Thu phóng timeline"><span>Timeline</span><button type="button" class="button" id="studio-zoom-out" aria-label="Thu nhỏ timeline">−</button><output id="studio-zoom-level" aria-live="polite">1×</output><button type="button" class="button" id="studio-zoom-in" aria-label="Phóng to timeline">+</button><button type="button" class="button" id="studio-zoom-fit">Vừa khung</button></div><div class="studio-timeline-scroll" id="studio-timeline-scroll" tabindex="0" role="region" aria-label="Timeline câu thoại, cuộn ngang khi phóng to"><div class="studio-timeline" id="studio-timeline" aria-label="Mốc câu thoại"><canvas id="studio-waveform-canvas" class="studio-waveform-canvas" aria-hidden="true"></canvas></div></div><audio id="studio-audio" controls preload="none" hidden aria-label="Giọng đọc của câu đang chọn"></audio><p class="muted">Khi phóng to, lăn chuột trên timeline, vuốt ngang hoặc kéo thanh cuộn để di chuyển. Câu màu đỏ có giọng tràn khung. Lời sửa vào video sau khi tạo giọng, nghe duyệt và xuất bản thành công.</p></div>
-        <div class="panel studio-script"><div class="studio-toolbar"><input id="studio-search" type="search" placeholder="Tìm lời thoại…" aria-label="Tìm lời thoại"><select id="studio-filter" aria-label="Lọc lời thoại"><option value="all">Tất cả câu</option><option value="stale">Cần tạo lại giọng</option><option value="warning">Có cảnh báo</option></select><button class="button" id="studio-select">Chọn các câu đang lọc</button></div><div id="studio-cues" class="studio-cues"></div><div class="studio-fields" id="studio-fields"><div id="studio-pacing-meter" class="studio-pacing-meter" role="status"><span id="studio-syl-badge" class="badge completed">1.0×</span><span id="studio-syl-text">0 âm tiết</span><button type="button" class="button" id="studio-ai-shorten" title="Rút gọn câu bằng AI">✨ Rút gọn AI</button></div><p id="studio-cue-info"></p><p id="studio-timing-warning" class="studio-timing-warning" role="status" hidden></p><div class="studio-timing-tools"><label>Bắt đầu <input id="studio-time-start" type="number" step="50"> ms</label><label>Kết thúc <input id="studio-time-end" type="number" step="50"> ms</label><button type="button" class="button" id="studio-shift-left" title="Tua sớm 50ms (Alt+[)">-50ms</button><button type="button" class="button" id="studio-shift-right" title="Kéo dài 50ms (Alt+])">+50ms</button></div><label>Phụ đề hiển thị<textarea id="studio-display" rows="3"></textarea></label><label>Nội dung phát âm<textarea id="studio-spoken" rows="3"></textarea></label><div class="studio-buttons"><button class="button" id="studio-listen-source">Nghe nguồn</button><button class="button" id="studio-listen-tts">Nghe giọng hiện tại</button><button class="button" id="studio-listen-sync" title="Xem video với giọng tiếng Việt">▶ Khớp video</button></div><details><summary>Văn bản và thông số của audio hiện tại</summary><p id="studio-final-text"></p><p id="studio-quality"></p></details></div></div></div>`;
+        <div class="panel studio-script"><div class="studio-toolbar"><input id="studio-search" type="search" placeholder="Tìm lời thoại…" aria-label="Tìm lời thoại"><select id="studio-filter" aria-label="Lọc lời thoại"><option value="all">Tất cả câu</option><option value="stale">Cần tạo lại giọng</option><option value="warning">Có cảnh báo</option></select><button class="button" id="studio-select">Chọn các câu đang lọc</button></div><div id="studio-cues" class="studio-cues"></div><div class="studio-fields" id="studio-fields"><div id="studio-pacing-meter" class="studio-pacing-meter" role="status"><span id="studio-syl-badge" class="badge completed">1.0×</span><span id="studio-syl-text">0 âm tiết</span><button type="button" class="button" id="studio-ai-shorten" title="Rút gọn câu bằng AI">✨ Rút gọn AI</button></div><p id="studio-cue-info"></p><p id="studio-timing-warning" class="studio-timing-warning" role="status" hidden></p><div class="studio-timing-tools"><label>Bắt đầu <input id="studio-time-start" type="number" step="50"> ms</label><label>Kết thúc <input id="studio-time-end" type="number" step="50"> ms</label><button type="button" class="button" id="studio-shift-left" title="Tua sớm 50ms (Alt+[)">-50ms</button><button type="button" class="button" id="studio-shift-right" title="Kéo dài 50ms (Alt+])">+50ms</button></div><label class="check-field" style="margin:4px 0 8px"><input type="checkbox" id="studio-sync-text"><span>Đồng bộ lời đọc theo phụ đề</span></label><label>Phụ đề hiển thị<textarea id="studio-display" rows="3"></textarea></label><label>Nội dung phát âm<textarea id="studio-spoken" rows="3"></textarea></label><div class="studio-buttons"><button class="button" id="studio-listen-source">Nghe nguồn</button><button class="button" id="studio-listen-tts">Nghe giọng hiện tại</button><button class="button" id="studio-listen-sync" title="Xem video với giọng tiếng Việt">▶ Khớp video</button></div><details><summary>Văn bản và thông số của audio hiện tại</summary><p id="studio-final-text"></p><p id="studio-quality"></p></details></div></div></div>`;
       el("studio-cue-info").insertAdjacentHTML("afterend", '<p id="studio-edit-note" class="muted" role="status" hidden></p><a class="button" id="studio-open-review" hidden>Mở duyệt TTS</a>');
       bind(job.job_id);
     }
@@ -224,7 +224,9 @@ const Studio = (() => {
     const existingCanvas = timeline.querySelector("#studio-waveform-canvas");
     timeline.innerHTML = current.cues.map((c, i) => {
       const isOverflow = Boolean(c.needs_review || Number(c.overflow_ms) > 0);
-      return `<button type="button" data-seek="${text(c.cue_id)}" aria-current="${c.cue_id === s.active}" aria-label="Tua đến câu ${i + 1}, ${text(c.cue_id)}${overflowLabel(c) ? `, ${overflowLabel(c)}` : ""}" title="${text(c.cue_id)} · ${formatTime(c.start_ms)} → ${formatTime(c.end_ms)} · ${text(c.source_text)}${overflowLabel(c) ? ` · ${overflowLabel(c)}` : ""}" style="left:${Math.max(0, c.start_ms / duration * 100)}%;width:${Math.max(0, (c.end_ms - c.start_ms) / duration * 100)}%" class="${c.stale ? "stale" : ""} ${isOverflow ? "overflow" : ""}">${i + 1}${isOverflow ? " ⚠" : ""}</button>`;
+      const isActive = c.cue_id === s.active;
+      const handles = (isActive && current.editable) ? '<span class="cue-handle-left" data-handle="left" aria-hidden="true"></span><span class="cue-handle-right" data-handle="right" aria-hidden="true"></span>' : '';
+      return `<button type="button" data-seek="${text(c.cue_id)}" aria-current="${isActive}" aria-label="Tua đến câu ${i + 1}, ${text(c.cue_id)}${overflowLabel(c) ? `, ${overflowLabel(c)}` : ""}" title="${text(c.cue_id)} · ${formatTime(c.start_ms)} → ${formatTime(c.end_ms)} · ${text(c.source_text)}${overflowLabel(c) ? ` · ${overflowLabel(c)}` : ""}" style="left:${Math.max(0, c.start_ms / duration * 100)}%;width:${Math.max(0, (c.end_ms - c.start_ms) / duration * 100)}%" class="${c.stale ? "stale" : ""} ${isOverflow ? "overflow" : ""}">${i + 1}${isOverflow ? " ⚠" : ""}${handles}</button>`;
     }).join("");
     if (existingCanvas) timeline.prepend(existingCanvas);
     else {
@@ -300,7 +302,46 @@ const Studio = (() => {
       } else if (event.altKey && event.key === "]") {
         event.preventDefault();
         shiftTiming(50);
+      } else if (event.ctrlKey && (event.key === " " || event.code === "Space")) {
+        event.preventDefault();
+        el("studio-listen-sync")?.click();
       }
+    });
+
+    el("studio-timeline").addEventListener("mousedown", event => {
+      const handle = event.target.closest("[data-handle]");
+      if (!handle || !current?.editable) return;
+      event.stopPropagation();
+      event.preventDefault();
+      const isLeft = handle.dataset.handle === "left";
+      const startX = event.clientX;
+      const duration = timelineDuration();
+      const timelineWidth = el("studio-timeline").offsetWidth;
+      const s = session(jobId);
+      const cue = current.cues.find(c => c.cue_id === s.active);
+      if (!cue) return;
+      const draft = s.drafts.get(cue.cue_id) || { display_text: cue.display_text, spoken_text: cue.spoken_text };
+      const origVal = isLeft ? (draft.start_ms ?? cue.start_ms) : (draft.end_ms ?? cue.end_ms);
+
+      const onMouseMove = moveEvent => {
+        const deltaPx = moveEvent.clientX - startX;
+        const deltaMs = Math.round((deltaPx / timelineWidth) * duration);
+        if (isLeft) {
+          draft.start_ms = Math.max(0, Math.min((draft.end_ms ?? cue.end_ms) - 100, origVal + deltaMs));
+        } else {
+          draft.end_ms = Math.max((draft.start_ms ?? cue.start_ms) + 100, origVal + deltaMs);
+        }
+        s.drafts.set(cue.cue_id, draft);
+        state.dirty = dirty();
+        renderActive();
+        drawTimeline();
+      };
+      const onMouseUp = () => {
+        window.removeEventListener("mousemove", onMouseMove);
+        window.removeEventListener("mouseup", onMouseUp);
+      };
+      window.addEventListener("mousemove", onMouseMove);
+      window.addEventListener("mouseup", onMouseUp);
     });
 
     el("studio-cues").onclick = event => {
@@ -326,6 +367,9 @@ const Studio = (() => {
 
     ["studio-display", "studio-spoken"].forEach(id => el(id).oninput = () => {
       const s = session(jobId), cue = current.cues.find(c => c.cue_id === s.active);
+      if (id === "studio-display" && el("studio-sync-text")?.checked) {
+        el("studio-spoken").value = el("studio-display").value;
+      }
       const prevDraft = s.drafts.get(cue.cue_id) || {};
       const draft = { ...prevDraft, display_text: el("studio-display").value, spoken_text: el("studio-spoken").value };
       if (draft.display_text === cue.display_text && draft.spoken_text === cue.spoken_text && draft.start_ms == null && draft.end_ms == null) s.drafts.delete(cue.cue_id);
