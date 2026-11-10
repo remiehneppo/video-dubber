@@ -120,6 +120,11 @@ def _editor(paths: WorkspacePaths) -> dict:
     review_ids = {str(cue["cue_id"]) for cue in review.get("cues", [])} if review_pending else set()
     review_required = {str(cue["cue_id"]) for cue in review.get("cues", [])
                        if cue.get("status") != "resolved"} if review_pending else set()
+    review_by_id = {
+        str(cue["cue_id"]): cue
+        for cue in review.get("cues", [])
+        if isinstance(cue, dict) and cue.get("cue_id") is not None
+    } if review_pending else {}
     editable = (state.get("status") == "completed"
                 or (state.get("status") == "waiting_review" and workflow.phase(paths.root) in {"script", "audio"}
                     and state.get("stages", {}).get("tts", {}).get("status") != "waiting_review")
@@ -154,6 +159,15 @@ def _editor(paths: WorkspacePaths) -> dict:
             max_borrow_silence_ms=int(settings.get("max_overflow_ms", 6000)),
             reserve_ms=int(settings.get("overflow_reserve_ms", 120)),
         )
+        review_cue = review_by_id.get(cue_id) if cue_id in review_required else None
+        review_suggestion = ""
+        if review_cue:
+            ft = str(review_cue.get("final_text") or "").strip()
+            if ft and ft != spoken:
+                review_suggestion = ft
+            for att in review_cue.get("quality_attempts", []) or []:
+                if isinstance(att, dict) and att.get("suggested_spoken_text"):
+                    review_suggestion = str(att["suggested_spoken_text"])
         result.append({
             **cue,
             "start_ms": effective_start,
@@ -163,6 +177,10 @@ def _editor(paths: WorkspacePaths) -> dict:
             "spoken_text": spoken,
             "editable": editable and cue_id not in review_ids,
             "needs_review": cue_id in review_required,
+            "review_id": str(review.get("review_id", "")) if review_cue else None,
+            "review_error_code": str(review_cue.get("error_code", "")) if review_cue else None,
+            "review_final_error": str(review_cue.get("final_error", "")) if review_cue else None,
+            "review_suggestion": review_suggestion or None,
             "final_text": row.get("final_text", ""), "stale": stale,
             "has_audio": bool(row.get("audio_path")),
             "tts_duration_ms": row.get("tts_duration_ms"),
@@ -424,6 +442,10 @@ def register_studio_routes(app: FastAPI, workspace: Path, resolve_job, manager_f
             source_text=str(cue.get("source_text", "")),
             protected_spans=cue.get("protected_spans", []),
         )
+        if shortened == text_to_shorten and cue.get("review_suggestion"):
+            cand = str(cue["review_suggestion"]).strip()
+            if cand and count_vietnamese_syllables(cand) < count_vietnamese_syllables(text_to_shorten):
+                shortened = cand
         return {
             "cue_id": req.cue_id,
             "original_text": text_to_shorten,

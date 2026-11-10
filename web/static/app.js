@@ -425,10 +425,15 @@ async function loadJob(jobId, review = false, polling = false) {
   const action = document.getElementById("job-action");
   if (action.dataset.signature !== signature) {
     action.dataset.signature = signature;
+    const isWfPhase = ["source", "script", "audio"].includes(job.review_kind);
     action.innerHTML = active ? `<h3>${queued ? "Đã xếp hàng tiếp tục" : "Đang xử lý video"}</h3><p>Trạng thái tự cập nhật. Bạn có thể quay lại danh sách công việc.</p>` :
+      isWfPhase ? `<h3>Quy trình lồng tiếng đang chờ duyệt</h3><p>Thực hiện kiểm tra và bấm nút xác nhận ở thanh workflow phía trên.</p><button class="button primary" id="scroll-to-workflow">Đi đến thanh workflow ↑</button>` :
       job.status === "waiting_review" || job.tts_review_recoverable ? `<h3>Cần bạn duyệt nội dung</h3><p>Lưu quyết định để tiếp tục từ bước đang chờ.</p><button class="button primary" id="detail-review">${review ? "Tải lại nội dung duyệt" : "Mở phần duyệt"}</button>` :
       job.status === "completed" ? '<h3>Xử lý hoàn tất</h3><p>Xem kết quả và thông tin kiểm tra bên dưới.</p>' :
       `<h3>${job.interrupted_recoverable ? "Bị gián đoạn" : "Xử lý bị dừng"} tại ${formatStage(job.current_stage)}</h3><p>${escapeHtml(job.last_error || "Checkpoint hiện có được giữ lại để tiếp tục.")}</p>${resumeControls(job)}`;
+    document.getElementById("scroll-to-workflow")?.addEventListener("click", () => {
+      document.getElementById("review-workflow")?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
     document.getElementById("detail-review")?.addEventListener("click", () => {
       if (review) { if (!state.dirty || window.confirm("Bỏ thay đổi chưa lưu và tải lại?")) { state.dirty = false; loadReview(jobId); } }
       else openJob(jobId, true);

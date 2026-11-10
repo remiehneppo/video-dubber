@@ -56,6 +56,12 @@ CONCISE_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("về cơ bản thì ", ""),
     ("thực hiện việc tính toán ", "tính "),
     ("thực hiện việc ", ""),
+    ("giao nhiệm vụ thực hiện ", "giao "),
+    ("thực hiện phép đo ", "đo "),
+    ("thực hiện phép đo", "đo"),
+    ("một nhà thám hiểm khác", "nhà thám hiểm khác"),
+    ("vẫn còn đang ", "vẫn đang "),
+    ("cho đến nay", "đến nay"),
     ("tiến hành ", ""),
 )
 
