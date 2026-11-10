@@ -34,6 +34,8 @@ const base = process.env.STUDIO_URL || "http://127.0.0.1:8098";
     await page.getByRole("button", {name: "Chốt lời và tạo giọng", exact: true}).waitFor();
     const editor = await (await page.request.get(`${api}/editor`)).json();
     assert(editor.cues.every(c => !c.has_audio));
+    // Unsaved draft must be auto-saved by the approve button instead of blocking it.
+    await page.locator("#studio-spoken").fill(editor.cues[0].spoken_text + " Nháp.");
     await page.getByRole("button", {name: "Chốt lời và tạo giọng", exact: true}).click();
     await phase("audio");
     await page.getByRole("button", {name: "Xuất bản video", exact: true}).waitFor();

@@ -17,8 +17,19 @@ const Studio = (() => {
     return sessions.get(jobId);
   }
 
+  function isNoop(cue, d) {
+    return d.display_text === cue.display_text && d.spoken_text === cue.spoken_text
+      && (d.start_ms == null || d.start_ms === cue.start_ms) && (d.end_ms == null || d.end_ms === cue.end_ms);
+  }
+
   function dirty() {
-    return current && session(current.job_id).drafts.size > 0;
+    if (!current) return false;
+    const s = session(current.job_id);
+    for (const [id, d] of [...s.drafts]) {
+      const cue = current.cues.find(c => c.cue_id === id);
+      if (!cue || isNoop(cue, d)) s.drafts.delete(id);
+    }
+    return s.drafts.size > 0;
   }
 
   async function mount(job, polling = false) {
@@ -305,6 +316,43 @@ const Studio = (() => {
     drawTimeline();
   }
 
+  async function saveDrafts() {
+    if (state.busy || !current) return false;
+    const jobId = current.job_id, s = session(jobId);
+    dirty();
+    if (!s.drafts.size) { toast("Không có lời sửa chưa lưu."); return true; }
+    if ([...s.drafts.values()].some(d => !d.display_text.trim() || !d.spoken_text.trim())) { toast("Phụ đề và lời đọc không được để trống.", true); return false; }
+    state.busy = true;
+    const controls = [...el("studio-editor").querySelectorAll("button,textarea,input")].map(control => [control, control.disabled]);
+    controls.forEach(([control]) => control.disabled = true);
+    const epoch = state.epoch;
+    let ok = false;
+    try {
+      const payload = await api(url(jobId, "editor"), {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          revision: current.revision,
+          cues: [...s.drafts].map(([cue_id, draft]) => ({
+            cue_id,
+            display_text: draft.display_text,
+            spoken_text: draft.spoken_text,
+            ...(draft.start_ms != null ? { start_ms: draft.start_ms } : {}),
+            ...(draft.end_ms != null ? { end_ms: draft.end_ms } : {}),
+          })),
+        }),
+      });
+      s.drafts.clear(); state.dirty = false; ok = true;
+      if (epoch !== state.epoch) return ok;
+      current = { ...current, ...payload }; renderCues(); renderActive(); drawTimeline();
+      toast(payload.tts_review_pending
+        ? "Đã lưu lời sửa. Hoàn tất lượt duyệt TTS đang chờ rồi tiếp tục tạo giọng."
+        : "Đã lưu lời sửa.");
+    } catch (error) { toast(error.message, true); }
+    finally { state.busy = false; controls.forEach(([control, disabled]) => control.disabled = disabled); renderActive(); }
+    return ok;
+  }
+
   function bind(jobId) {
     const viewport = el("studio-timeline-scroll");
     viewport.addEventListener("wheel", event => {
@@ -530,39 +578,7 @@ const Studio = (() => {
     if (el("inline-save-decision")) el("inline-save-decision").onclick = () => submitInlineTTSDecision("edit");
     if (el("inline-retry-decision")) el("inline-retry-decision").onclick = () => submitInlineTTSDecision("retry");
 
-    el("studio-save").onclick = async () => {
-      if (state.busy) return;
-      const s = session(jobId);
-      if (!s.drafts.size) return toast("Không có lời sửa chưa lưu.");
-      if ([...s.drafts.values()].some(d => !d.display_text.trim() || !d.spoken_text.trim())) return toast("Phụ đề và lời đọc không được để trống.", true);
-      state.busy = true;
-      const controls = [...el("studio-editor").querySelectorAll("button,textarea,input")].map(control => [control, control.disabled]);
-      controls.forEach(([control]) => control.disabled = true);
-      const epoch = state.epoch;
-      try {
-        const payload = await api(url(jobId, "editor"), {
-          method: "PUT",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            revision: current.revision,
-            cues: [...s.drafts].map(([cue_id, draft]) => ({
-              cue_id,
-              display_text: draft.display_text,
-              spoken_text: draft.spoken_text,
-              ...(draft.start_ms != null ? { start_ms: draft.start_ms } : {}),
-              ...(draft.end_ms != null ? { end_ms: draft.end_ms } : {}),
-            })),
-          }),
-        });
-        s.drafts.clear(); state.dirty = false;
-        if (epoch !== state.epoch) return;
-        current = { ...current, ...payload }; renderCues(); renderActive(); drawTimeline();
-        toast(payload.tts_review_pending
-          ? "Đã lưu lời sửa. Hoàn tất lượt duyệt TTS đang chờ rồi tiếp tục tạo giọng."
-          : "Đã lưu lời sửa. Chốt lời và tạo giọng để cập nhật audio. Xuất bản khi nghe duyệt xong.");
-      } catch (error) { toast(error.message, true); }
-      finally { state.busy = false; controls.forEach(([control, disabled]) => control.disabled = disabled); renderActive(); }
-    };
+    el("studio-save").onclick = () => saveDrafts();
 
     el("studio-regenerate").onclick = async () => {
       if (state.busy) return;
@@ -634,5 +650,5 @@ const Studio = (() => {
     document.querySelectorAll("audio,video").forEach(player => { if (player !== event.target && player.id !== "studio-video" && player.id !== "studio-audio") player.pause(); });
   }, true);
 
-  return { mount, dirty };
+  return { mount, dirty, save: saveDrafts };
 })();

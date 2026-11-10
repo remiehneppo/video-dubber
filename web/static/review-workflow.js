@@ -89,9 +89,12 @@ const ReviewWorkflow = (() => {
     const actions = root.querySelector("#workflow-actions");
 
     async function action(suffix, body, message) {
-      if (state.busy || dirty() || Studio.dirty()) return toast("Lưu nội dung đang sửa trước khi tiếp tục.", true);
+      if (state.busy) return toast("Đang xử lý thao tác trước, vui lòng chờ giây lát.", true);
+      if (dirty()) return toast("Bấm \"Lưu lời gốc\" để lưu phần lời gốc đang sửa trước khi tiếp tục.", true);
+      if (Studio.dirty() && !(await Studio.save())) return;
       state.busy = true;
       try {
+        if (body && body.revision) body = { ...body, revision: (await api(`${base}/workflow`)).revision };
         await api(`${base}/${suffix}`, { method: "POST", headers: { "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) });
         toast(message); state.busy = false; await refreshAll(); await loadJob(job.job_id);
       } catch (error) { toast(error.message, true); }
