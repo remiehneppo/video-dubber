@@ -269,9 +269,10 @@ class JobState:
     last_error: str | None
     created_at: str
     updated_at: str
+    video_title: str | None = None
 
     @classmethod
-    def create(cls, job_id: str, input_file: Path) -> JobState:
+    def create(cls, job_id: str, input_file: Path, video_title: str | None = None) -> JobState:
         now = utc_now_iso()
         return cls(
             schema_version="1.0",
@@ -283,10 +284,11 @@ class JobState:
             last_error=None,
             created_at=now,
             updated_at=now,
+            video_title=video_title,
         )
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema_version": self.schema_version,
             "job_id": self.job_id,
             "status": self.status.value,
@@ -297,6 +299,9 @@ class JobState:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
+        if self.video_title:
+            payload["video_title"] = self.video_title
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> JobState:
@@ -306,6 +311,7 @@ class JobState:
         stages = {stage: StageProgress() for stage in StageName}
         for name, progress in raw_stages.items():
             stages[StageName(str(name))] = StageProgress.from_dict(progress)  # type: ignore[arg-type]
+        video_title = str(data["video_title"]).strip() if data.get("video_title") else None
         return cls(
             schema_version=str(data["schema_version"]),
             job_id=str(data["job_id"]),
@@ -316,4 +322,5 @@ class JobState:
             last_error=str(data["last_error"]) if data.get("last_error") is not None else None,
             created_at=str(data["created_at"]),
             updated_at=str(data["updated_at"]),
+            video_title=video_title,
         )

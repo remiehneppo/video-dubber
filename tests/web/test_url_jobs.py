@@ -1,3 +1,4 @@
+from pathlib import Path
 import shutil
 import subprocess
 from types import SimpleNamespace
@@ -139,3 +140,131 @@ def test_url_job_requires_downloader_before_creating_job(tmp_path, monkeypatch):
     response = TestClient(create_app(workspace)).post("/api/jobs/from-url", json={"url": VIDEO_URL})
     assert response.status_code == 503
     assert not list(workspace.glob("*/job_state.json"))
+
+
+def test_extract_and_sanitize_youtube_titles():
+    assert video_download.extract_youtube_video_id(f"https://youtu.be/{VIDEO_ID}") == VIDEO_ID
+    assert video_download.extract_youtube_video_id(f"https://www.youtube.com/shorts/{VIDEO_ID}") == VIDEO_ID
+    assert video_download.sanitize_video_title("  Title \n with   spaces\t ") == "Title with spaces"
+    assert video_download.sanitize_video_title("") is None
+    assert video_download.sanitize_video_title(None) is None
+
+
+def test_fetch_youtube_title_oembed_and_fallback(monkeypatch):
+    class FakeResponse:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def read(self): return b'{"title": "Sample OEmbed Title"}'
+
+    monkeypatch.setattr(video_download, "urlopen", lambda req, timeout: FakeResponse())
+    assert video_download.fetch_youtube_title(VIDEO_URL) == "Sample OEmbed Title"
+
+    def fail_urlopen(req, timeout): raise OSError("Network down")
+    monkeypatch.setattr(video_download, "urlopen", fail_urlopen)
+
+    def fake_subprocess_run(cmd, **kwargs):
+        assert cmd[0] == "yt-dlp" and "--print" in cmd
+        return SimpleNamespace(returncode=0, stdout="Sample YTDLP Title\n", stderr="")
+
+    monkeypatch.setattr(video_download.subprocess, "run", fake_subprocess_run)
+    assert video_download.fetch_youtube_title(VIDEO_URL) == "Sample YTDLP Title"
+
+
+def test_download_youtube_captures_stdout_title_sidecar(tmp_path, monkeypatch):
+    output = tmp_path / f"youtube_{VIDEO_ID}.mp4"
+
+    def run(command, **kwargs):
+        output.write_bytes(b"video-bytes")
+        return SimpleNamespace(returncode=0, stdout="My Lecture Title\n", stderr="")
+
+    monkeypatch.setattr(video_download.subprocess, "run", run)
+    result = video_download.download_youtube(VIDEO_URL, tmp_path, 1000)
+    assert result == output
+    assert video_download.read_youtube_title_sidecar(result) == "My Lecture Title"
+
+
+def test_url_job_persists_and_surfaces_real_video_title_across_api(tmp_path, monkeypatch):
+    source = tmp_path / "sample.mp4"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=15:d=2",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(source),
+    ], check=True)
+    workspace = tmp_path / "workspace"
+
+    expected_title = "Gilbert Strang: Linear Algebra vs Calculus"
+
+    def download(url, directory, max_bytes):
+        target = directory / f"youtube_{VIDEO_ID}.mp4"
+        shutil.copyfile(source, target)
+        video_download.youtube_title_sidecar(target).write_text(expected_title, encoding="utf-8")
+        return target
+
+    monkeypatch.setattr(web_app.shutil, "which", lambda executable: "/usr/bin/yt-dlp")
+    monkeypatch.setattr(web_app, "download_youtube", download)
+    monkeypatch.setattr(web_app, "fetch_youtube_title", lambda url: expected_title)
+    monkeypatch.setenv("VIDEO_DUBBER_MAX_UPLOAD_BYTES", "10000000")
+
+    client = TestClient(create_app(workspace))
+    response = client.post("/api/jobs/from-url", json={
+        "url": VIDEO_URL, "domain": "math", "glossary_review": False,
+    })
+    assert response.status_code == 202
+    data = response.json()
+    job_id = data["job_id"]
+    assert data["video_name"] == expected_title
+
+    job_state = read_json(workspace / job_id / "job_state.json")
+    assert job_state.get("video_title") == expected_title
+    assert Path(job_state["input_file"]).name == f"youtube_{VIDEO_ID}.mp4"
+
+    jobs = client.get("/api/jobs").json()["jobs"]
+    assert len(jobs) == 1
+    assert jobs[0]["video_name"] == expected_title
+
+    detail = client.get(f"/api/jobs/{job_id}").json()
+    assert detail["video_name"] == expected_title
+
+
+def test_video_name_resolution_priorities_and_cache(tmp_path):
+    job_dir = tmp_path / "workspace" / "job_mock"
+    job_dir.mkdir(parents=True)
+
+    state = {"input_file": f"input/youtube_{VIDEO_ID}.mp4"}
+    assert web_app._video_name(job_dir, state) == f"youtube_{VIDEO_ID}.mp4"
+
+    web_app._cache_youtube_title(tmp_path / "workspace", VIDEO_ID, "Cached Title")
+    assert web_app._video_name(job_dir, state) == "Cached Title"
+
+    input_dir = job_dir / "input"
+    input_dir.mkdir()
+    (input_dir / "input_metadata.v1.json").write_text(f'{{"video_title": "Metadata Title"}}', encoding="utf-8")
+    assert web_app._video_name(job_dir, state) == "Metadata Title"
+
+    (job_dir / "video_title.txt").write_text("Sidecar Title", encoding="utf-8")
+    assert web_app._video_name(job_dir, state) == "Sidecar Title"
+
+    state["video_title"] = "State Title"
+    assert web_app._video_name(job_dir, state) == "State Title"
+
+
+def test_hydrate_workspace_youtube_titles(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    job_dir = workspace / "job_legacy"
+    job_dir.mkdir()
+
+    paths = web_app.WorkspacePaths.create(workspace, "job_legacy")
+    store = web_app.CheckpointStore.create(paths.job_state_file, job_id="job_legacy", input_file=Path(f"input/youtube_{VIDEO_ID}.mp4"))
+    store.mark_job(web_app.JobStatus.COMPLETED)
+    store.save()
+
+    monkeypatch.setattr(web_app, "fetch_youtube_title", lambda url: "Hydrated Legacy Title")
+    hydrated = web_app.hydrate_workspace_youtube_titles(workspace)
+    assert hydrated == 1
+
+    reloaded = read_json(paths.job_state_file)
+    assert reloaded["video_title"] == "Hydrated Legacy Title"
+    assert web_app._video_name(job_dir, reloaded) == "Hydrated Legacy Title"
+

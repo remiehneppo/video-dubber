@@ -318,20 +318,23 @@ def cmd_batch_validate(args: argparse.Namespace) -> int:
 
 def cmd_web(args: argparse.Namespace) -> int:
     try:
+        import threading
         import uvicorn
-        from web.app import create_app
+        from web.app import create_app, hydrate_workspace_youtube_titles
     except ModuleNotFoundError:
         print("web failed: uvicorn is not installed")
         return 1
     try:
+        workspace = Path(args.workspace)
         app = create_app(
-            Path(args.workspace),
+            workspace,
             trusted_dirs=args.trusted_dirs,
             config_path=Path(args.config) if args.config else None,
         )
     except ValueError as exc:
         print(f"web failed: {exc}")
         return 1
+    threading.Thread(target=hydrate_workspace_youtube_titles, args=(workspace,), daemon=True).start()
     uvicorn.run(app, host=args.host, port=args.port)
     return 0
 
@@ -425,7 +428,8 @@ def _format_batch_status_entry(workspace: Path, entry: dict[str, object]) -> lis
         job_id = str(item.get("job_id", ""))
         state_path = root / "jobs" / job_id / "job_state.json"
         job_state = read_json(state_path) if state_path.exists() else {}
-        video = _video_name(item.get("input_name") or item.get("input_file") or job_state.get("input_file"))
+        title = str(item.get("video_title") or (job_state.get("video_title") if isinstance(job_state, dict) else None) or "").strip()
+        video = title or _video_name(item.get("input_name") or item.get("input_file") or job_state.get("input_file"))
         status = str(item.get("status") or job_state.get("status") or "unknown")
         progress = _job_progress(job_state) if isinstance(job_state, dict) and job_state else "-"
         error = (
@@ -444,11 +448,12 @@ def _format_job_status_entry(workspace: Path, entry: dict[str, object]) -> list[
         return []
     job_id = str(state.get("job_id") or root.name)
     status = str(state.get("status", "unknown"))
+    title = str(state.get("video_title") or "").strip()
     lines = [
         "Jobs:",
         _format_status_row(
             job_id,
-            _video_name(state.get("input_file")),
+            title or _video_name(state.get("input_file")),
             status,
             _job_progress(state),
             str(state.get("last_error") or ""),

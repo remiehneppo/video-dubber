@@ -809,7 +809,10 @@ def run_job_init(ctx: StageContext, copied_input: Path) -> None:
     ctx.store.mark_stage(StageName.JOB_INIT, StageStatus.RUNNING)
     ctx.store.save()
     metadata_path = ctx.paths.input_dir / "input_metadata.v1.json"
-    write_json_atomic(metadata_path, ctx.ffmpeg.probe(copied_input))
+    probe_data = ctx.ffmpeg.probe(copied_input)
+    if ctx.store.state.video_title:
+        probe_data["video_title"] = ctx.store.state.video_title
+    write_json_atomic(metadata_path, probe_data)
     StageArtifacts(ctx.paths, ctx.store, ctx.manifest).publish_file(
         stage=StageName.JOB_INIT,
         name="input_metadata",

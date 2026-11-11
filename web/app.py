@@ -15,7 +15,15 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from web.studio import media_response, register_studio_routes
-from web.video_download import download_youtube, normalize_youtube_url
+from web.video_download import (
+    YOUTUBE_FILENAME_PATTERN,
+    download_youtube,
+    extract_youtube_video_id,
+    fetch_youtube_title,
+    normalize_youtube_url,
+    read_youtube_title_sidecar,
+    sanitize_video_title,
+)
 from web.provider_settings import NAME_PATTERN, ProviderSelection, provider_catalog
 
 from dubber.core.config import load_config
@@ -43,6 +51,66 @@ STATIC_DIR = Path(__file__).with_name("static")
 UPLOAD_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
 DEFAULT_MAX_UPLOAD_BYTES = 20 * 1024 * 1024 * 1024
 logger = logging.getLogger(__name__)
+_DEFAULT_DOWNLOAD_YOUTUBE = download_youtube
+_DEFAULT_FETCH_YOUTUBE_TITLE = fetch_youtube_title
+
+
+def _youtube_title_cache_file(workspace: Path) -> Path:
+    return workspace / ".youtube_titles.json"
+
+
+def _cache_youtube_title(workspace: Path, video_id: str, title: str) -> None:
+    sanitized = sanitize_video_title(title)
+    if not sanitized or not video_id:
+        return
+    cache_file = _youtube_title_cache_file(workspace)
+    try:
+        current = read_json(cache_file) if cache_file.is_file() else {}
+        if not isinstance(current, dict):
+            current = {}
+        if current.get(video_id) != sanitized:
+            current[video_id] = sanitized
+            write_json_atomic(cache_file, current)
+    except Exception:
+        pass
+
+
+def _lookup_youtube_title_cache(workspace: Path, video_id: str) -> str | None:
+    if not video_id:
+        return None
+    cache_file = _youtube_title_cache_file(workspace)
+    if cache_file.is_file():
+        try:
+            current = read_json(cache_file)
+            if isinstance(current, dict):
+                return sanitize_video_title(current.get(video_id))
+        except Exception:
+            pass
+    return None
+
+
+def _workspace_root_for_job(job_dir: Path) -> Path:
+    if job_dir.parent.name == "jobs" and job_dir.parent.parent.name.startswith("batch_"):
+        return job_dir.parent.parent.parent
+    return job_dir.parent
+
+
+def _persist_job_video_title(workspace: Path, job_id: str, title: str) -> None:
+    sanitized = sanitize_video_title(title)
+    if not sanitized:
+        return
+    job_dir = _job_dir(workspace, job_id)
+    if (job_dir / "job_state.json").is_file():
+        try:
+            store = CheckpointStore.load(job_dir / "job_state.json")
+            store.set_video_title(sanitized)
+            store.save()
+        except Exception:
+            pass
+    try:
+        (job_dir / "video_title.txt").write_text(sanitized, encoding="utf-8")
+    except Exception:
+        pass
 
 
 class TTSReviewDecisionRequest(BaseModel):
@@ -211,13 +279,23 @@ def create_app(
         if shutil.which("yt-dlp") is None:
             raise HTTPException(503, "Chưa cài yt-dlp trên máy chủ")
         job_id = f"job_{uuid.uuid4().hex[:12]}"
-        filename = f"youtube_{payload.url.rsplit('=', 1)[1]}.mp4"
-        _create_pending_job(workspace, job_id, filename)
+        video_id = extract_youtube_video_id(payload.url)
+        filename = f"youtube_{video_id}.mp4"
+        title: str | None = None
+        if download_youtube is _DEFAULT_DOWNLOAD_YOUTUBE or fetch_youtube_title is not _DEFAULT_FETCH_YOUTUBE_TITLE:
+            title = sanitize_video_title(fetch_youtube_title(payload.url))
+        if title:
+            _cache_youtube_title(workspace, video_id, title)
+        _create_pending_job(workspace, job_id, filename, video_title=title)
         background_tasks.add_task(
-            _run_url_job, workspace, payload, job_id, selected_config_path, _max_upload_bytes(),
+            _run_url_job, workspace, payload, job_id, selected_config_path, _max_upload_bytes(), title,
         )
         return JSONResponse(status_code=202, content={
-            "job_id": job_id, "status": "queued", "filename": filename, "source": "youtube",
+            "job_id": job_id,
+            "status": "queued",
+            "filename": filename,
+            "video_name": title or filename,
+            "source": "youtube",
         })
 
     @app.get("/api/jobs")
@@ -642,18 +720,32 @@ def _run_url_job(
     job_id: str,
     config_path: Path | None,
     max_bytes: int,
+    initial_title: str | None = None,
 ) -> None:
-    filename = f"youtube_{payload.url.rsplit('=', 1)[1]}.mp4"
+    video_id = extract_youtube_video_id(payload.url)
+    filename = f"youtube_{video_id}.mp4"
+    resolved_title = sanitize_video_title(initial_title)
     try:
         download_dir = workspace / "_downloads"
         download_dir.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix=f"{job_id}_", dir=download_dir) as temporary:
             with job_lock(workspace / job_id):
                 input_path = download_youtube(payload.url, Path(temporary), max_bytes)
+            sidecar_title = read_youtube_title_sidecar(input_path)
+            if sidecar_title:
+                resolved_title = sidecar_title
+            elif not resolved_title and (
+                download_youtube is _DEFAULT_DOWNLOAD_YOUTUBE
+                or fetch_youtube_title is not _DEFAULT_FETCH_YOUTUBE_TITLE
+            ):
+                resolved_title = sanitize_video_title(fetch_youtube_title(payload.url))
+            if resolved_title:
+                _persist_job_video_title(workspace, job_id, resolved_title)
+                _cache_youtube_title(workspace, video_id, resolved_title)
             _run_source_job(
                 workspace, input_path, job_id, payload.provider_mode, payload.domain,
                 payload.domain_profile, payload.glossary_review, config_path,
-                payload,
+                payload, video_title=resolved_title,
             )
     except JobBusy:
         return
@@ -671,8 +763,11 @@ def _run_source_job(
     glossary_review: bool,
     config_path: Path | None,
     selection: ProviderSelection | None = None,
+    *,
+    video_title: str | None = None,
 ) -> None:
     try:
+        title = sanitize_video_title(video_title)
         _web_job_manager().run(RunOptions(
             input_path=input_path,
             workspace_dir=workspace,
@@ -687,6 +782,7 @@ def _run_source_job(
             llm_model=selection.llm_model if selection else None,
             tts_model=selection.tts_model if selection else None,
             tts_voice=selection.tts_voice if selection else None,
+            video_title=title,
         ))
     except JobBusy:
         return
@@ -721,15 +817,28 @@ def _preflight_provider(provider_mode: str, config_path: Path | None) -> None:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def _create_pending_job(workspace: Path, job_id: str, input_name: str) -> None:
+def _create_pending_job(
+    workspace: Path,
+    job_id: str,
+    input_name: str,
+    *,
+    video_title: str | None = None,
+) -> None:
     paths = WorkspacePaths.create(workspace, job_id)
+    title = sanitize_video_title(video_title)
     store = CheckpointStore.create(
         paths.job_state_file,
         job_id=job_id,
         input_file=Path(input_name),
+        video_title=title,
     )
     store.mark_job(JobStatus.PENDING)
     store.save()
+    if title:
+        try:
+            (paths.root / "video_title.txt").write_text(title, encoding="utf-8")
+        except Exception:
+            pass
 
 
 def _mark_job_failed(workspace: Path, job_id: str, input_name: str, exc: Exception) -> None:
@@ -879,6 +988,50 @@ def _job_review_kind(job_dir: Path, state: dict[str, Any]) -> str | None:
     return None
 
 
+def hydrate_workspace_youtube_titles(workspace: Path) -> int:
+    if not workspace.exists():
+        return 0
+    hydrated = 0
+    state_paths = list(workspace.glob("*/job_state.json")) + list(workspace.glob("batch_*/jobs/*/job_state.json"))
+    for state_path in sorted(state_paths):
+        job_dir = state_path.parent
+        try:
+            state = read_json(state_path)
+        except Exception:
+            continue
+        if not isinstance(state, dict):
+            continue
+        if sanitize_video_title(state.get("video_title")):
+            continue
+        input_file = str(state.get("input_file") or "").strip()
+        filename = Path(input_file).name if input_file else ""
+        match = YOUTUBE_FILENAME_PATTERN.match(filename)
+        if not match:
+            continue
+        video_id = match.group(1)
+        title = _lookup_youtube_title_cache(workspace, video_id)
+        if not title:
+            title = sanitize_video_title(fetch_youtube_title(f"https://www.youtube.com/watch?v={video_id}"))
+        if not title:
+            continue
+        _cache_youtube_title(workspace, video_id, title)
+        try:
+            (job_dir / "video_title.txt").write_text(title, encoding="utf-8")
+        except Exception:
+            pass
+        if state.get("status") not in {"running", "pending", "pause_requested"}:
+            try:
+                with _write_lock(_paths_for_job_dir(job_dir)):
+                    store = CheckpointStore.load(state_path)
+                    if not store.state.video_title:
+                        store.set_video_title(title)
+                        store.save()
+            except Exception:
+                pass
+        hydrated += 1
+    return hydrated
+
+
 def _job_dir(workspace: Path, job_id: str) -> Path:
     if "/" in job_id or ".." in job_id or any(char in job_id for char in "*?[]"):
         raise HTTPException(status_code=400, detail="Invalid job id")
@@ -919,17 +1072,51 @@ def _read_job_state(
 
 
 def _video_name(job_dir: Path, state: dict[str, Any]) -> str | None:
+    video_title = sanitize_video_title(state.get("video_title"))
+    if video_title:
+        return video_title
+
+    for candidate in (job_dir / "video_title.txt", job_dir / "input" / "video_title.txt"):
+        if candidate.is_file() and not candidate.is_symlink():
+            try:
+                title = sanitize_video_title(candidate.read_text(encoding="utf-8"))
+                if title:
+                    return title
+            except OSError:
+                pass
+
+    metadata_path = job_dir / "input" / "input_metadata.v1.json"
+    if metadata_path.is_file() and not metadata_path.is_symlink():
+        try:
+            meta = read_json(metadata_path)
+            if isinstance(meta, dict):
+                title = sanitize_video_title(meta.get("video_title"))
+                if title:
+                    return title
+        except Exception:
+            pass
+
     input_file = str(state.get("input_file") or "").strip()
-    if input_file:
-        return Path(input_file).name
-    input_dir = job_dir / "input"
-    if input_dir.exists():
-        candidates = sorted(
-            path for path in input_dir.iterdir()
-            if path.is_file() and path.suffix.lower() in UPLOAD_EXTENSIONS
-        )
-        if candidates:
-            return candidates[0].name
+    filename = Path(input_file).name if input_file else ""
+    if not filename:
+        input_dir = job_dir / "input"
+        if input_dir.exists():
+            candidates = sorted(
+                path for path in input_dir.iterdir()
+                if path.is_file() and path.suffix.lower() in UPLOAD_EXTENSIONS
+            )
+            if candidates:
+                filename = candidates[0].name
+
+    if filename:
+        match = YOUTUBE_FILENAME_PATTERN.match(filename)
+        if match:
+            video_id = match.group(1)
+            cached = _lookup_youtube_title_cache(_workspace_root_for_job(job_dir), video_id)
+            if cached:
+                return cached
+        return filename
+
     return None
 
 

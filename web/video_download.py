@@ -1,8 +1,13 @@
 """Download a single YouTube video for the existing local-file pipeline."""
+import json
 from pathlib import Path
 import re
 import subprocess
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
+from urllib.request import Request, urlopen
+
+
+YOUTUBE_FILENAME_PATTERN = re.compile(r"^youtube_([A-Za-z0-9_-]{11})(?:\.[A-Za-z0-9]+)?$")
 
 
 def normalize_youtube_url(value: str) -> str:
@@ -24,6 +29,65 @@ def normalize_youtube_url(value: str) -> str:
     return f"https://www.youtube.com/watch?v={video_id}"
 
 
+def extract_youtube_video_id(value: str) -> str:
+    normalized = normalize_youtube_url(value)
+    return parse_qs(urlsplit(normalized).query)["v"][0]
+
+
+def sanitize_video_title(value: object) -> str | None:
+    if value is None:
+        return None
+    cleaned = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", str(value)).strip()
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return cleaned[:500] if cleaned else None
+
+
+def youtube_title_sidecar(video_path: Path) -> Path:
+    return video_path.with_suffix(".title.txt")
+
+
+def read_youtube_title_sidecar(video_path: Path) -> str | None:
+    sidecar = youtube_title_sidecar(video_path)
+    if sidecar.is_symlink() or not sidecar.is_file():
+        return None
+    try:
+        return sanitize_video_title(sidecar.read_text(encoding="utf-8"))
+    except OSError:
+        return None
+
+
+def fetch_youtube_title(url: str, timeout: int = 5) -> str | None:
+    normalized = normalize_youtube_url(url)
+    oembed_url = f"https://www.youtube.com/oembed?url={quote(normalized, safe=':/?=&')}&format=json"
+    req = Request(oembed_url, headers={"User-Agent": "Mozilla/5.0 (compatible; VideoDubber/2.0)"})
+    try:
+        with urlopen(req, timeout=min(timeout, 4)) as response:
+            if getattr(response, "status", 200) == 200:
+                payload = json.loads(response.read().decode("utf-8"))
+                if isinstance(payload, dict):
+                    title = sanitize_video_title(payload.get("title"))
+                    if title:
+                        return title
+    except Exception:
+        pass
+    try:
+        result = subprocess.run([
+            "yt-dlp", "--ignore-config", "--no-plugin-dirs", "--no-playlist",
+            "--quiet", "--no-warnings", "--no-progress", "--no-cache-dir",
+            "--js-runtimes", "node", "--socket-timeout", str(min(timeout, 15)),
+            "--print", "title", "--", normalized,
+        ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
+        if result.returncode == 0:
+            lines = [line.strip() for line in (getattr(result, "stdout", "") or "").splitlines() if line.strip()]
+            if lines:
+                title = sanitize_video_title(lines[-1])
+                if title:
+                    return title
+    except Exception:
+        pass
+    return None
+
+
 def download_youtube(url: str, directory: Path, max_bytes: int) -> Path:
     url = normalize_youtube_url(url)
     filename = f"youtube_{parse_qs(urlsplit(url).query)['v'][0]}"
@@ -37,8 +101,9 @@ def download_youtube(url: str, directory: Path, max_bytes: int) -> Path:
             "--max-filesize", str(max_bytes),
             "--format", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
             "--merge-output-format", "mp4", "--remux-video", "mp4",
+            "--no-simulate", "--print", "after_move:%(title)s",
             "--output", str(directory / f"{filename}.%(ext)s"), "--", url,
-        ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=3600)
+        ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=3600)
     except FileNotFoundError as exc:
         raise RuntimeError("Chưa cài yt-dlp trên máy chủ") from exc
     except subprocess.TimeoutExpired as exc:
@@ -49,4 +114,9 @@ def download_youtube(url: str, directory: Path, max_bytes: int) -> Path:
         raise RuntimeError("yt-dlp không tạo được video; video có thể đang phát trực tiếp hoặc không khả dụng")
     if output.stat().st_size > max_bytes:
         raise ValueError("Video YouTube vượt giới hạn dung lượng cho phép")
+    stdout_lines = [line.strip() for line in (getattr(result, "stdout", "") or "").splitlines() if line.strip()]
+    if stdout_lines:
+        title = sanitize_video_title(stdout_lines[-1])
+        if title:
+            youtube_title_sidecar(output).write_text(title, encoding="utf-8")
     return output

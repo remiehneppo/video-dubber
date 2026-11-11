@@ -55,6 +55,7 @@ class RunOptions:
     llm_model: str | None = None
     tts_model: str | None = None
     tts_voice: str | None = None
+    video_title: str | None = None
 
 
 @dataclass(frozen=True)
@@ -116,7 +117,20 @@ class JobManager:
 
         job_id = options.job_id or f"job_{uuid.uuid4().hex[:12]}"
         paths = WorkspacePaths.create(options.workspace_dir, job_id)
-        store = CheckpointStore.create(paths.job_state_file, job_id=job_id, input_file=Path("input") / input_path.name)
+        video_title = str(options.video_title).strip() if options.video_title else None
+        if not video_title and paths.job_state_file.exists():
+            try:
+                existing = read_json(paths.job_state_file)
+                if isinstance(existing, dict) and existing.get("video_title"):
+                    video_title = str(existing["video_title"]).strip() or None
+            except Exception:
+                pass
+        store = CheckpointStore.create(
+            paths.job_state_file,
+            job_id=job_id,
+            input_file=Path("input") / input_path.name,
+            video_title=video_title,
+        )
         manifest = ArtifactManifest.create(job_id, paths.manifest_file)
         copied_input = paths.input_dir / input_path.name
         shutil.copy2(input_path, copied_input)

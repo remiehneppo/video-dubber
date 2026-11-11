@@ -14,8 +14,18 @@ class CheckpointStore:
         self.state = state
 
     @classmethod
-    def create(cls, state_path: Path, *, job_id: str, input_file: Path) -> CheckpointStore:
-        return cls(state_path=state_path, state=JobState.create(job_id=job_id, input_file=input_file))
+    def create(
+        cls,
+        state_path: Path,
+        *,
+        job_id: str,
+        input_file: Path,
+        video_title: str | None = None,
+    ) -> CheckpointStore:
+        return cls(
+            state_path=state_path,
+            state=JobState.create(job_id=job_id, input_file=input_file, video_title=video_title),
+        )
 
     @classmethod
     def load(cls, state_path: Path) -> CheckpointStore:
@@ -46,6 +56,14 @@ class CheckpointStore:
             self.state,
             status=status,
             last_error=error,
+            updated_at=utc_now_iso(),
+        )
+
+    def set_video_title(self, video_title: str | None) -> None:
+        cleaned = str(video_title).strip() if video_title else None
+        self.state = replace(
+            self.state,
+            video_title=cleaned or None,
             updated_at=utc_now_iso(),
         )
 
