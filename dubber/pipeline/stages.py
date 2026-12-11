@@ -3751,9 +3751,25 @@ def _render_mixing(ctx: StageContext, copied_input: Path, tts_audio: Path, durat
             raise ValueError(f"Unsupported subtitles.mode: {ctx.config.subtitles.mode}")
         subtitle_ass_path = (export_dir / "subtitles.ass") if export_dir else ctx.paths.artifact_path("subtitles.ass")
         video_width, video_height = _video_dimensions(ctx.ffmpeg.probe(muxed_video))
+        words: list[dict[str, Any]] | None = None
+        if ctx.paths.artifact_path("word_timeline.v1.json").exists():
+            words = ctx.artifact_json("word_timeline.v1.json").get("words", [])
+        elif ctx.paths.artifact_path("transcript.v1.json").exists():
+            transcript_payload = ctx.artifact_json("transcript.v1.json")
+            words = [
+                word
+                for segment in transcript_payload.get("segments", [])
+                if isinstance(segment, dict)
+                for word in segment.get("words", [])
+                if isinstance(word, dict)
+            ]
         subtitle_ass_path.write_text(
             render_ass(
-                build_spoken_subtitle_cues(ctx.artifact_json("spoken_cues.v1.json")),
+                build_spoken_subtitle_cues(
+                    ctx.artifact_json("spoken_cues.v1.json"),
+                    words=words,
+                    config=ctx.config.subtitles,
+                ),
                 ctx.config.subtitles,
                 video_width=video_width,
                 video_height=video_height,

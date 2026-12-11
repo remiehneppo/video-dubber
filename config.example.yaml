@@ -193,7 +193,7 @@ subtitles:
   # Chiều cao subtitle tối đa theo tỷ lệ chiều cao video.
   max_height_ratio: 0.10
   # Opacity nền subtitle, từ 0.0 đến 1.0.
-  background_opacity: 0.50
+  background_opacity: 0.75
   # Font phải tồn tại trong môi trường FFmpeg/libass.
   font_family: Arial
   # Kích thước font và lề dưới theo tỷ lệ kích thước video.
@@ -203,10 +203,10 @@ subtitles:
   source_enabled: true
   translation_enabled: true
   # Cue dài hơn sẽ được chia; cue ngắn hơn được kéo tới minimum khi an toàn.
-  max_cue_duration_ms: 4000
-  min_cue_duration_ms: 700
+  max_cue_duration_ms: 4500
+  min_cue_duration_ms: 1000
   # Mục tiêu wrap mỗi dòng subtitle.
-  max_chars_per_line: 48
+  max_chars_per_line: 64
 
 asr_service:
   # Chỉ openai_compatible được hỗ trợ trong provider-mode thật.

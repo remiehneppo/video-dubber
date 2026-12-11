@@ -10,7 +10,7 @@ from dubber.orchestrator.artifact_manifest import ArtifactManifest
 from dubber.orchestrator.checkpoint_store import CheckpointStore
 from dubber.pipeline.stage_context import StageContext
 from dubber.pipeline.stages import run_mixing
-from dubber.subtitles.ass import SubtitleCue, build_spoken_subtitle_cues, build_subtitle_cues, render_ass
+from dubber.subtitles.ass import SubtitleCue, _balanced_wrap, _clean_hyphen_spacing, build_spoken_subtitle_cues, build_subtitle_cues, render_ass
 
 
 def test_spoken_cues_use_exact_final_text_read_by_tts() -> None:
@@ -72,7 +72,7 @@ def test_build_subtitle_cues_keeps_source_when_translation_missing() -> None:
             ]
         },
         {"segments": []},
-        SubtitleConfig(),
+        SubtitleConfig(min_cue_duration_ms=700),
     )
 
     assert cues == [SubtitleCue(start_ms=100, end_ms=900, source_text="Hello.", translation_text="")]
@@ -93,7 +93,149 @@ def test_render_ass_uses_bottom_center_half_opacity_box_and_escapes_text() -> No
     assert r"\an2" in ass
     assert "MaxSubtitleHeight: 108" in ass
     assert "A (brace)" in ass
-    assert r"\NXin chào" in ass
+    assert "Xin chào" in ass
+    assert r"\c&H0080E6FF&" in ass
+    assert r"\c&H00FFFFFF&" in ass
+    assert r"\b1" in ass
+
+
+def test_spoken_cues_with_words_split_at_punctuation_and_respect_duration() -> None:
+    config = SubtitleConfig(min_cue_duration_ms=1_000, max_cue_duration_ms=4_500, max_chars_per_line=64)
+    spoken = {
+        "cues": [
+            {
+                "cue_id": "cue_1",
+                "original_start_ms": 11_020,
+                "original_end_ms": 19_600,
+                "target_end_ms": 19_600,
+                "source_text": "The fundamental, root -of -it -all building block for linear algebra is the vector. So it's worth making sure we agree.",
+                "display_text": "Nền tảng cốt lõi của toàn bộ đại số tuyến tính chính là vectơ. Vì vậy, chúng ta cần thống nhất với nhau.",
+            }
+        ]
+    }
+    words = [
+        {"text": "The", "start_ms": 11_020, "end_ms": 11_320},
+        {"text": "fundamental,", "start_ms": 11_320, "end_ms": 11_720},
+        {"text": "root", "start_ms": 11_900, "end_ms": 12_180},
+        {"text": "-of", "start_ms": 12_180, "end_ms": 12_380},
+        {"text": "-it", "start_ms": 12_380, "end_ms": 12_520},
+        {"text": "-all", "start_ms": 12_520, "end_ms": 12_720},
+        {"text": "building", "start_ms": 12_720, "end_ms": 13_100},
+        {"text": "block", "start_ms": 13_100, "end_ms": 13_420},
+        {"text": "for", "start_ms": 13_420, "end_ms": 13_600},
+        {"text": "linear", "start_ms": 13_600, "end_ms": 13_980},
+        {"text": "algebra", "start_ms": 13_980, "end_ms": 14_420},
+        {"text": "is", "start_ms": 14_420, "end_ms": 14_600},
+        {"text": "the", "start_ms": 14_600, "end_ms": 14_760},
+        {"text": "vector.", "start_ms": 14_760, "end_ms": 15_160},
+        {"text": "So", "start_ms": 15_360, "end_ms": 15_620},
+        {"text": "it's", "start_ms": 15_620, "end_ms": 15_900},
+        {"text": "worth", "start_ms": 15_900, "end_ms": 16_300},
+        {"text": "making", "start_ms": 16_300, "end_ms": 16_800},
+        {"text": "sure", "start_ms": 16_800, "end_ms": 17_400},
+        {"text": "we", "start_ms": 17_400, "end_ms": 18_200},
+        {"text": "agree.", "start_ms": 18_200, "end_ms": 19_600},
+    ]
+
+    cues = build_spoken_subtitle_cues(spoken, words=words, config=config)
+
+    assert len(cues) == 2
+    assert cues[0].source_text == "The fundamental, root-of-it-all building block for linear algebra is the vector."
+    assert cues[0].translation_text == "Nền tảng cốt lõi của toàn bộ đại số tuyến tính chính là vectơ."
+    assert cues[1].source_text == "So it's worth making sure we agree."
+    assert cues[1].translation_text == "Vì vậy, chúng ta cần thống nhất với nhau."
+    assert all(1_000 <= (c.end_ms - c.start_ms) <= 4_600 for c in cues)
+
+
+def test_clean_hyphen_spacing_and_balanced_wrap() -> None:
+    assert _clean_hyphen_spacing("root -of -it -all on x -axis with 1 .5") == "root-of-it-all on x-axis with 1.5"
+
+    wrapped = _balanced_wrap(
+        "Chi tiết về góc nhìn này khá trừu tượng, và tôi nghĩ tốt nhất là nên tạm bỏ qua nó cho đến cuối chuỗi này.",
+        max_chars_per_line=60,
+    )
+    assert len(wrapped) == 2
+    assert all(len(line) <= 60 for line in wrapped)
+    assert min(len(line.split()) for line in wrapped) >= 5
+
+
+def test_render_ass_scales_font_to_fit_max_height_ratio_and_monolingual_modes() -> None:
+    long_cue = SubtitleCue(
+        start_ms=0,
+        end_ms=4_000,
+        source_text="This is a sufficiently long English sentence that spans two lines on screen when rendered.",
+        translation_text="Đây là một câu tiếng Việt đủ dài để phải ngắt thành hai dòng cân đối trên màn hình video.",
+    )
+    ass_bi = render_ass(
+        [long_cue],
+        SubtitleConfig(max_height_ratio=0.10, font_size_ratio=0.026, max_chars_per_line=50),
+        video_width=1920,
+        video_height=1080,
+    )
+    # Height budget is 108px; 4 lines at 24/28px (~117px) must scale down below 28px
+    assert r"\fs28" not in ass_bi
+    assert r"\c&H0080E6FF&" in ass_bi
+
+    ass_mono_tr = render_ass(
+        [long_cue],
+        SubtitleConfig(source_enabled=False, translation_enabled=True, max_chars_per_line=64),
+        video_width=1920,
+        video_height=1080,
+    )
+    assert r"\c&H0080E6FF&" not in ass_mono_tr
+    assert "English sentence" not in ass_mono_tr
+    assert r"\fs28" in ass_mono_tr
+
+    ass_mono_src = render_ass(
+        [long_cue],
+        SubtitleConfig(source_enabled=True, translation_enabled=False, max_chars_per_line=64),
+        video_width=1920,
+        video_height=1080,
+    )
+    assert r"\c&H0080E6FF&" not in ass_mono_src
+    assert "tiếng Việt" not in ass_mono_src
+    assert r"\fs28" in ass_mono_src
+
+
+def test_run_mixing_passes_word_timeline_to_subtitles(tmp_path: Path) -> None:
+    config = DubberConfig(
+        subtitles=SubtitleConfig(enabled=True, output_sidecar=True, max_cue_duration_ms=2_000, min_cue_duration_ms=800)
+    )
+    ctx, copied_input, tts_audio, _ = _mixing_context(tmp_path, config)
+    _write_json(
+        ctx.paths.artifact_path("spoken_cues.v1.json"),
+        {
+            "cues": [
+                {
+                    "cue_id": "cue_1",
+                    "original_start_ms": 0,
+                    "original_end_ms": 3_600,
+                    "source_text": "First clause here. Second clause there.",
+                    "display_text": "Mệnh đề đầu tiên. Mệnh đề thứ hai.",
+                }
+            ]
+        },
+    )
+    _write_json(
+        ctx.paths.artifact_path("word_timeline.v1.json"),
+        {
+            "words": [
+                {"text": "First", "start_ms": 0, "end_ms": 400},
+                {"text": "clause", "start_ms": 420, "end_ms": 900},
+                {"text": "here.", "start_ms": 920, "end_ms": 1_500},
+                {"text": "Second", "start_ms": 1_800, "end_ms": 2_300},
+                {"text": "clause", "start_ms": 2_320, "end_ms": 2_900},
+                {"text": "there.", "start_ms": 2_920, "end_ms": 3_600},
+            ]
+        },
+    )
+
+    run_mixing(ctx, copied_input, tts_audio, duration_ms=3_600)
+    ass_text = ctx.paths.artifact_path("subtitles.ass").read_text(encoding="utf-8")
+    dialogue_lines = [line for line in ass_text.splitlines() if line.startswith("Dialogue:")]
+    assert len(dialogue_lines) == 2
+    assert "Mệnh đề đầu tiên." in dialogue_lines[0]
+    assert "Mệnh đề thứ hai." in dialogue_lines[1]
 
 
 def test_run_mixing_skips_burn_in_when_subtitles_disabled(tmp_path: Path) -> None:

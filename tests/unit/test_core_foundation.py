@@ -344,4 +344,4 @@ def test_config_example_loads_provider_sections(monkeypatch: pytest.MonkeyPatch)
     assert config.tts_service.max_speedup_ratio == 1.2
     assert config.subtitles.enabled is False
     assert config.subtitles.mode == "burn_in"
-    assert config.subtitles.background_opacity == 0.5
+    assert config.subtitles.background_opacity == 0.75
