@@ -132,3 +132,167 @@ def test_invalid_selections_do_not_create_jobs(tmp_path, selection):
     response = TestClient(create_app(workspace)).post("/api/jobs/from-url", json={"url": "https://youtu.be/BaW_jenozKc", **selection})
     assert response.status_code == 422
     assert not list(workspace.glob("*/job_state.json"))
+
+
+def test_catalog_includes_stage_models_for_gguf_and_distinct_http(tmp_path, monkeypatch):
+    gguf_dir = tmp_path / "hy-mt"
+    gguf_dir.mkdir()
+    (gguf_dir / "Hy-MT3-1.8B-en-vi-Q8_0.gguf").write_bytes(b"GGUF")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump({
+        "asr_service": {"base_url": "https://asr.test/v1", "api_key": "secret-asr", "model": "asr-default"},
+        "llm_service": {"base_url": "https://llm.test/v1", "api_key": "secret-llm", "model": "flash"},
+        "tts_service": {"base_url": "https://tts.test/v1", "api_key": "secret-tts", "model": "tts-default", "voice": "CDY"},
+        "stage_models": {
+            "translation": {
+                "provider": "llama_cpp_server",
+                "mode": "mt_plain",
+                "model_path": str(gguf_dir),
+                "model": "Hy-MT3-1.8B-en-vi-Q8_0.gguf",
+            },
+            "semantic_gate": {
+                "provider": "openai_compatible",
+                "base_url": "https://gate.test/v1",
+                "api_key": "secret-gate",
+                "model": "gate-default",
+            },
+        },
+    }), encoding="utf-8")
+
+    def handler(request):
+        if request.url.path == "/v1/voices":
+            return httpx.Response(200, json={"data": [{"id": "CDY", "name": "CDY", "source": "cloned"}]})
+        if request.url.host == "gate.test":
+            assert request.headers["Authorization"] == "Bearer secret-gate"
+            return httpx.Response(200, json={"data": [{"id": "gate-default"}, {"id": "gate-pro"}]})
+        return httpx.Response(200, json={"data": [{"id": f"{request.url.host.split('.')[0]}-model"}]})
+
+    mock_catalog(monkeypatch, handler)
+    response = TestClient(create_app(tmp_path / "workspace", config_path=config_path)).get("/api/provider-settings")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["stage_models"]["translation"] == {
+        "provider": "llama_cpp_server",
+        "mode": "mt_plain",
+        "model": "Hy-MT3-1.8B-en-vi-Q8_0.gguf",
+        "inherited": False,
+        "models": ["Hy-MT3-1.8B-en-vi-Q8_0.gguf"],
+    }
+    assert data["stage_models"]["semantic_gate"] == {
+        "provider": "openai_compatible",
+        "mode": "llm_json",
+        "model": "gate-default",
+        "inherited": False,
+        "models": ["gate-default", "gate-pro"],
+    }
+    assert set(data["stage_models"]) == {
+        "translation",
+        "semantic_gate",
+        "glossary",
+        "boundary",
+        "semantic_retry",
+        "tts_rephrase",
+        "tts_semantic_gate",
+        "source_normalization",
+    }
+    assert data["stage_models"]["glossary"]["inherited"] is True
+    assert data["stage_models"]["glossary"]["model"] == "flash"
+    assert str(gguf_dir) not in response.text
+    assert "secret-" not in response.text
+
+
+@pytest.mark.parametrize("source", ["upload", "trusted", "youtube"])
+def test_job_stage_model_selection_persisted_and_restored(tmp_path, provider_config, monkeypatch, source):
+    video = tmp_path / "sample.mp4"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=15:d=2",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(video),
+    ], check=True)
+    workspace = tmp_path / "workspace"
+    client = TestClient(create_app(workspace, trusted_dirs=[tmp_path], config_path=provider_config))
+    stage_models = {
+        "translation": "hy-mt3-chosen",
+        "semantic_gate": "validator-chosen",
+        "tts_rephrase": "rephrase-chosen",
+    }
+    if source == "upload":
+        response = client.post(
+            "/api/jobs",
+            params={"filename": video.name, "llm_model": "llm-chosen", "stage_models": json.dumps(stage_models)},
+            content=video.read_bytes(),
+            headers={"content-type": "video/mp4"},
+        )
+    elif source == "trusted":
+        response = client.post(
+            "/api/jobs/from-source",
+            json={"root_id": 0, "relative_path": video.name, "llm_model": "llm-chosen", "stage_models": stage_models},
+        )
+    else:
+        def download(url, directory, max_bytes):
+            target = directory / video.name
+            shutil.copyfile(video, target)
+            return target
+        monkeypatch.setattr(web_app.shutil, "which", lambda executable: "/usr/bin/yt-dlp")
+        monkeypatch.setattr(web_app, "download_youtube", download)
+        response = client.post(
+            "/api/jobs/from-url",
+            json={"url": "https://youtu.be/BaW_jenozKc", "llm_model": "llm-chosen", "stage_models": stage_models},
+        )
+
+    assert response.status_code == 202, response.text
+    job_id = response.json()["job_id"]
+    paths = WorkspacePaths.create(workspace, job_id, create_dirs=False)
+    restored = JobManager()._load_resolved_config(paths)
+    bundle = build_provider_bundle(restored)
+    assert bundle.llm.model == "llm-chosen"
+    assert bundle.llm_for("translation").model == "hy-mt3-chosen"
+    assert bundle.llm_for("semantic_gate").model == "validator-chosen"
+    assert bundle.llm_for("tts_rephrase").model == "rephrase-chosen"
+    assert bundle.llm_for("glossary").model == "llm-chosen"
+
+
+def test_preflight_validates_stage_model_overrides_and_rejects_bad_gguf(tmp_path, monkeypatch):
+    gguf_dir = tmp_path / "hy-mt"
+    gguf_dir.mkdir()
+    (gguf_dir / "good.gguf").write_bytes(b"GGUF")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump({
+        "asr_service": {"base_url": "https://asr.test/v1", "api_key": "secret-asr", "model": "asr-default"},
+        "llm_service": {"base_url": "https://llm.test/v1", "api_key": "secret-llm", "model": "flash"},
+        "tts_service": {"base_url": "https://tts.test/v1", "api_key": "secret-tts", "model": "tts-default", "voice": "CDY"},
+        "stage_models": {
+            "translation": {
+                "provider": "llama_cpp_server",
+                "mode": "mt_plain",
+                "model_path": str(gguf_dir),
+                "model": "good.gguf",
+            }
+        },
+    }), encoding="utf-8")
+    monkeypatch.setattr("dubber.providers.llama_cpp_server.resolve_llama_server_binary", lambda *_: "/usr/bin/llama-server")
+    monkeypatch.setattr(web_app.shutil, "which", lambda executable: "/usr/bin/yt-dlp")
+
+    workspace = tmp_path / "workspace"
+    client = TestClient(create_app(workspace, config_path=config_path))
+
+    bad_role = client.post(
+        "/api/jobs/from-url",
+        json={
+            "url": "https://youtu.be/BaW_jenozKc",
+            "provider_mode": "openai_compatible",
+            "stage_models": {"unknown_role": "x"},
+        },
+    )
+    assert bad_role.status_code == 422
+
+    bad_gguf = client.post(
+        "/api/jobs/from-url",
+        json={
+            "url": "https://youtu.be/BaW_jenozKc",
+            "provider_mode": "openai_compatible",
+            "stage_models": {"translation": "missing.gguf"},
+        },
+    )
+    assert bad_gguf.status_code == 400
+    assert "missing.gguf" in bad_gguf.json()["detail"]

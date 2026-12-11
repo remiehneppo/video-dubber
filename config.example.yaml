@@ -252,6 +252,43 @@ llm_optimization:
   usage_telemetry: true
   schema_mode: embedded
 
+# Ghi đè model/provider riêng theo từng stage/role.
+# Các role hợp lệ: glossary, source_normalization, boundary, translation,
+# semantic_gate, semantic_retry, tts_rephrase, tts_semantic_gate.
+# Role nào không khai báo sẽ kế thừa mặc định từ llm_service.
+#
+# Ví dụ chạy model chuyên dịch GGUF cục bộ cho stage translation (tự bật llama-server)
+# trong khi semantic_gate/glossary/retry vẫn dùng llm_service:
+# stage_models:
+#   translation:
+#     provider: llama_cpp_server
+#     mode: mt_plain
+#     model_path: /path/to/Hy-MT3-1.8B-en-vi-GGUF
+#     model: Hy-MT3-1.8B-en-vi-Q8_0.gguf
+#     ctx_size: 4096
+#     gpu_layers: auto
+#     parallel: 2
+#     temperature: 0.7
+#     top_p: 0.6
+#     top_k: 20
+#     repeat_penalty: 1.05
+#     prompt_style: hy_mt
+#     target_language: Vietnamese
+#     include_glossary: true
+#     include_context: true
+#     # Nếu file GGUF đặt nhầm eos_token_id (vd Hy-MT3 dùng 120020 thay vì 3):
+#     extra_args: ["--override-kv", "tokenizer.ggml.eos_token_id=int:120020"]
+#
+# Hoặc trỏ tới endpoint HTTP OpenAI-compatible riêng (vd llama-server đã chạy sẵn):
+# stage_models:
+#   translation:
+#     provider: openai_compatible
+#     mode: mt_plain
+#     base_url: http://127.0.0.1:8081/v1
+#     api_key: local-mt
+#     model: Hy-MT3-1.8B-en-vi-Q8_0.gguf
+stage_models: {}
+
 tts_service:
   provider: openai_compatible
   # Endpoint gốc; adapter gọi POST {base_url}/audio/speech.

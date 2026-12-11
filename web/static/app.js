@@ -6,6 +6,14 @@ const state = {
 };
 const STAGES = {job_init: "Khởi tạo", audio_extract: "Tách âm thanh", vad: "Phát hiện giọng nói", asr: "Nhận dạng", glossary: "Thuật ngữ", translation: "Dịch", tts: "Tạo giọng", mixing: "Phối âm"};
 const PROVIDER_FIELDS = ["asr_model", "llm_model", "tts_model", "tts_voice"];
+const EXTRA_STAGE_ROLE_SPECS = [
+  ["glossary", "Model thuật ngữ (glossary)"],
+  ["boundary", "Model tách ranh giới câu (boundary)"],
+  ["semantic_retry", "Model dịch lại sau gate (semantic_retry)"],
+  ["tts_rephrase", "Model rút gọn TTS (tts_rephrase)"],
+  ["tts_semantic_gate", "Model kiểm duyệt rút gọn (tts_semantic_gate)"],
+  ["source_normalization", "Model chuẩn hóa nguồn (source_normalization)"],
+];
 Object.assign(state, {route: "", epoch: 0, dirty: false, busy: false, queued: new Map(), reviewJob: null, reviewBaseline: null, cueDrafts: new Map()});
 const labels = {
   paused: "Đã tạm dừng", pause_requested: "Đang tạm dừng", pending: "Đang chờ", running: "Đang chạy", waiting_review: "Cần duyệt",
@@ -123,6 +131,30 @@ function showVoiceDescription() {
       : "Dùng giọng mặc định trong cấu hình máy chủ. Giọng clone đã lưu sẽ xuất hiện trong danh sách khi tải lại.";
 }
 
+function ensureExtraStageRoleInputs() {
+  const container = document.getElementById("stage-models-extra-grid");
+  if (!container || container.childElementCount > 0) return;
+  for (const [role, labelText] of EXTRA_STAGE_ROLE_SPECS) {
+    const label = document.createElement("label");
+    label.className = "field";
+    const span = document.createElement("span");
+    span.textContent = labelText;
+    const input = document.createElement("input");
+    input.id = `stage-model-${role}`;
+    input.dataset.stageRole = role;
+    input.setAttribute("list", `stage-models-${role}`);
+    input.maxLength = 200;
+    input.placeholder = "Kế thừa LLM mặc định";
+    const datalist = document.createElement("datalist");
+    datalist.id = `stage-models-${role}`;
+    const meta = document.createElement("small");
+    meta.id = `stage-meta-${role}`;
+    meta.className = "muted";
+    label.append(span, input, datalist, meta);
+    container.append(label);
+  }
+}
+
 async function loadProviderSettings() {
   if (state.providerSettingsLoading) return;
   state.providerSettingsLoading = true;
@@ -131,6 +163,7 @@ async function loadProviderSettings() {
   button.disabled = true;
   status.textContent = "Đang lấy model và giọng đọc từ server…";
   try {
+    ensureExtraStageRoleInputs();
     const data = await api("/api/provider-settings");
     for (const kind of ["asr", "llm", "tts"]) {
       const input = document.getElementById(`${kind}-model`);
@@ -138,6 +171,31 @@ async function loadProviderSettings() {
       input.defaultValue = data.defaults[`${kind}_model`] || "";
       document.getElementById(`${kind}-models`).replaceChildren(...(data.models[kind] || []).map(id => new Option(id, id)));
     }
+    const stageModels = data.stage_models || {};
+    document.querySelectorAll("[data-stage-role]").forEach((input) => {
+      const role = input.dataset.stageRole;
+      const datalist = document.getElementById(`stage-models-${role}`);
+      const meta = document.getElementById(`stage-meta-${role}`);
+      const stage = stageModels[role];
+      const choices = (stage && Array.isArray(stage.models) && stage.models.length) ? stage.models : (data.models.llm || []);
+      if (datalist) datalist.replaceChildren(...choices.map(id => new Option(id, id)));
+      if (stage && !stage.inherited && stage.model) {
+        if (!state.providerSettingsLoaded && !input.value) input.value = stage.model;
+        input.defaultValue = stage.model;
+        input.placeholder = stage.model;
+      } else {
+        input.defaultValue = "";
+        input.placeholder = stage && stage.model ? `Kế thừa LLM mặc định (${stage.model})` : "Kế thừa LLM mặc định";
+      }
+      if (meta) {
+        if (!stage || stage.inherited) {
+          meta.textContent = stage && stage.model ? `Kế thừa LLM mặc định (${stage.model})` : "Kế thừa LLM mặc định";
+        } else {
+          const providerLabel = stage.provider === "llama_cpp_server" ? "Local GGUF" : "HTTP";
+          meta.textContent = stage.error ? `${providerLabel} · ${stage.mode} · ${stage.error}` : `${providerLabel} · ${stage.mode}`;
+        }
+      }
+    });
     const select = document.getElementById("tts-voice");
     const wanted = select.value || data.defaults.tts_voice;
     state.providerVoices = data.voices;
@@ -265,6 +323,12 @@ async function submitJob(event) {
   const domain = document.getElementById("domain").value.trim();
   const profile = document.getElementById("domain-profile").value.trim();
   const providerSelection = Object.fromEntries(PROVIDER_FIELDS.map(name => [name, document.getElementById(name.replace("_", "-")).value.trim() || null]));
+  const stageModels = {};
+  document.querySelectorAll("[data-stage-role]").forEach((input) => {
+    const val = input.value.trim();
+    if (val) stageModels[input.dataset.stageRole] = val;
+  });
+  if (Object.keys(stageModels).length) providerSelection.stage_models = stageModels;
 
   button.disabled = true;
   status.textContent = state.sourceMode === "host"
@@ -304,7 +368,10 @@ async function submitJob(event) {
       });
       if (domain) params.set("domain", domain);
       if (profile) params.set("domain_profile", profile);
-      for (const [name, value] of Object.entries(providerSelection)) if (value) params.set(name, value);
+      for (const [name, value] of Object.entries(providerSelection)) {
+        if (!value) continue;
+        params.set(name, name === "stage_models" ? JSON.stringify(value) : value);
+      }
       result = await api(`/api/jobs?${params}`, {
         method: "POST",
         headers: { "content-type": file.type || "application/octet-stream" },

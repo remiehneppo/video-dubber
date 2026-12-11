@@ -2,15 +2,17 @@ from __future__ import annotations
 
 import shutil
 
+from collections.abc import Awaitable, Callable
 from math import ceil
 from pathlib import Path
 from typing import Any
 
+from dubber.core.enums import LLMRole
 from dubber.core.io import read_json, write_json_atomic
 from dubber.core.concurrency import ProviderConcurrency
 from dubber.core.paths import WorkspacePaths
 from dubber.domain.profiles import protected_translation_errors
-from dubber.providers.factory import ProviderBundle
+from dubber.providers.factory import ProviderBundle, llm_for_role
 from dubber.providers.ffmpeg import FFmpegAdapter
 from dubber.tts.aligner import apply_time_stretch
 from dubber.tts.audio_quality import (
@@ -31,6 +33,19 @@ from dubber.tts.rephrase import (
 )
 from dubber.llm.request_executor import LLMRequestExecutor
 from dubber.tts.semantic import SemanticMetrics, compare_tts_transcript
+
+
+async def _run_llm_role(
+    concurrency: object,
+    role: str,
+    operation: Callable[[], Awaitable[Any]],
+) -> Any:
+    if concurrency is None:
+        return await operation()
+    run_role = getattr(concurrency, "run_llm_role", None)
+    if callable(run_role):
+        return await run_role(role, operation)
+    return await concurrency.run_llm(operation)  # type: ignore[attr-defined]
 
 
 def produce_mock_tts_segment(*, paths: WorkspacePaths, segment: dict[str, Any]) -> dict[str, Any]:
@@ -535,7 +550,7 @@ async def produce_provider_tts_segment(
 
             async def rephrase() -> str:
                 return await rephrase_tts_text(
-                    provider_bundle.llm,
+                    llm_for_role(provider_bundle, LLMRole.TTS_REPHRASE.value),
                     text=current_text,
                     target_duration_ms=available_ms,
                     current_duration_ms=tts_duration_ms,
@@ -551,7 +566,7 @@ async def produce_provider_tts_segment(
                 )
 
             try:
-                rephrased_text = await (rephrase() if concurrency is None else concurrency.run_llm(rephrase))
+                rephrased_text = await _run_llm_role(concurrency, "tts_rephrase", rephrase)
             except ValueError as exc:
                 if "tts_rephrase_empty" not in str(exc):
                     raise
@@ -598,15 +613,15 @@ async def produce_provider_tts_segment(
                 raise ValueError(error)
             async def judge_equivalence() -> EquivalenceResult:
                 return await judge_tts_equivalence(
-                    provider_bundle.llm,
+                    llm_for_role(provider_bundle, LLMRole.TTS_SEMANTIC_GATE.value),
                     original_text=source_text,
                     candidate_text=rephrased_text,
                     segment_id=segment_id,
                     request_executor=llm_request_executor,
                 )
 
-            equivalence_result = await (
-                judge_equivalence() if concurrency is None else concurrency.run_llm(judge_equivalence)
+            equivalence_result = await _run_llm_role(
+                concurrency, "tts_semantic_gate", judge_equivalence
             )
             if not equivalence_result.accepted:
                 if rephrase_count < rephrase_attempts:

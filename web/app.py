@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
 import uuid
+from dataclasses import replace
 from tempfile import TemporaryDirectory
 from collections.abc import Sequence
 from datetime import datetime, timezone
@@ -13,7 +15,7 @@ from typing import Any, Literal
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from web.studio import media_response, register_studio_routes
 from web.video_download import (
     YOUTUBE_FILENAME_PATTERN,
@@ -248,7 +250,7 @@ def create_app(
             payload.relative_path,
             expected="video",
         )
-        _preflight_provider(payload.provider_mode, selected_config_path)
+        _preflight_provider_with_selection(payload.provider_mode, selected_config_path, payload)
         job_id = f"job_{uuid.uuid4().hex[:12]}"
         _create_pending_job(workspace, job_id, input_path.name)
         background_tasks.add_task(
@@ -275,7 +277,7 @@ def create_app(
 
     @app.post("/api/jobs/from-url", status_code=202)
     def create_job_from_url(payload: URLJobRequest, background_tasks: BackgroundTasks) -> JSONResponse:
-        _preflight_provider(payload.provider_mode, selected_config_path)
+        _preflight_provider_with_selection(payload.provider_mode, selected_config_path, payload)
         if shutil.which("yt-dlp") is None:
             raise HTTPException(503, "Chưa cài yt-dlp trên máy chủ")
         job_id = f"job_{uuid.uuid4().hex[:12]}"
@@ -352,6 +354,7 @@ def create_app(
         llm_model: str | None = Query(None, min_length=1, max_length=200, pattern=NAME_PATTERN),
         tts_model: str | None = Query(None, min_length=1, max_length=200, pattern=NAME_PATTERN),
         tts_voice: str | None = Query(None, min_length=1, max_length=200, pattern=NAME_PATTERN),
+        stage_models: str | None = Query(None, max_length=4000),
     ) -> JSONResponse:
         safe_name = Path(filename).name
         if safe_name != filename or Path(safe_name).suffix.lower() not in UPLOAD_EXTENSIONS:
@@ -360,7 +363,27 @@ def create_app(
         if content_type and not (content_type.startswith("video/") or content_type == "application/octet-stream"):
             raise HTTPException(status_code=415, detail="Expected a video or binary request body")
 
-        _preflight_provider(provider_mode, selected_config_path)
+        parsed_stage_models: dict[str, str] | None = None
+        if stage_models is not None:
+            try:
+                decoded = json.loads(stage_models)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail="Invalid stage_models JSON") from exc
+            if not isinstance(decoded, dict):
+                raise HTTPException(status_code=422, detail="stage_models must be a JSON object")
+            parsed_stage_models = decoded
+        try:
+            selection = ProviderSelection(
+                asr_model=asr_model,
+                llm_model=llm_model,
+                tts_model=tts_model,
+                tts_voice=tts_voice,
+                stage_models=parsed_stage_models,
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+        _preflight_provider_with_selection(provider_mode, selected_config_path, selection)
         job_id = f"job_{uuid.uuid4().hex[:12]}"
         upload_dir = workspace / "_uploads"
         upload_dir.mkdir(parents=True, exist_ok=True)
@@ -392,7 +415,7 @@ def create_app(
             domain_profile,
             glossary_review,
             selected_config_path,
-            ProviderSelection(asr_model=asr_model, llm_model=llm_model, tts_model=tts_model, tts_voice=tts_voice),
+            selection,
         )
         return JSONResponse(
             status_code=202,
@@ -782,6 +805,7 @@ def _run_source_job(
             llm_model=selection.llm_model if selection else None,
             tts_model=selection.tts_model if selection else None,
             tts_voice=selection.tts_voice if selection else None,
+            stage_model_overrides=selection.stage_model_overrides() if selection else (),
             video_title=title,
         ))
     except JobBusy:
@@ -813,6 +837,39 @@ def _preflight_provider(provider_mode: str, config_path: Path | None) -> None:
         return
     try:
         validate_provider_config(load_config(config_path or Path("config.example.yaml")))
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+_DEFAULT_PREFLIGHT_PROVIDER = _preflight_provider
+
+
+def _preflight_provider_with_selection(
+    provider_mode: str,
+    config_path: Path | None,
+    selection: ProviderSelection | None = None,
+) -> None:
+    if _preflight_provider is not _DEFAULT_PREFLIGHT_PROVIDER:
+        _preflight_provider(provider_mode, config_path)
+        return
+    if provider_mode != "openai_compatible":
+        return
+    try:
+        config = load_config(config_path or Path("config.example.yaml"))
+        if selection is not None:
+            config = replace(
+                config,
+                asr_service=replace(config.asr_service, model=selection.asr_model or config.asr_service.model),
+                llm_service=replace(config.llm_service, model=selection.llm_model or config.llm_service.model),
+                tts_service=replace(
+                    config.tts_service,
+                    model=selection.tts_model or config.tts_service.model,
+                    voice=selection.tts_voice or config.tts_service.voice,
+                ),
+            )
+            for role, model_name in selection.stage_model_overrides():
+                config = config.with_stage_model_override(role, model=model_name)
+        validate_provider_config(config)
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

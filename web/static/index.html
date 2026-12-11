@@ -104,10 +104,16 @@
               <p class="muted">Lựa chọn được lưu riêng cho job này. Có thể chọn model server cung cấp hoặc nhập tên model khác.</p>
               <div class="form-grid">
                 <label class="field"><span>Model nhận dạng (ASR)</span><input id="asr-model" list="asr-models" maxlength="200" placeholder="Dùng cấu hình máy chủ"><datalist id="asr-models"></datalist></label>
-                <label class="field"><span>Model dịch và biên tập (LLM)</span><input id="llm-model" list="llm-models" maxlength="200" placeholder="Dùng cấu hình máy chủ"><datalist id="llm-models"></datalist></label>
+                <label class="field"><span>Model LLM mặc định (Glossary / Biên tập)</span><input id="llm-model" list="llm-models" maxlength="200" placeholder="Dùng cấu hình máy chủ"><datalist id="llm-models"></datalist></label>
+                <label class="field"><span>Model dịch thuật (translation)</span><input id="stage-model-translation" data-stage-role="translation" list="stage-models-translation" maxlength="200" placeholder="Kế thừa LLM mặc định"><datalist id="stage-models-translation"></datalist><small id="stage-meta-translation" class="muted"></small></label>
+                <label class="field"><span>Model kiểm duyệt ngữ nghĩa (semantic_gate)</span><input id="stage-model-semantic_gate" data-stage-role="semantic_gate" list="stage-models-semantic_gate" maxlength="200" placeholder="Kế thừa LLM mặc định"><datalist id="stage-models-semantic_gate"></datalist><small id="stage-meta-semantic_gate" class="muted"></small></label>
                 <label class="field"><span>Model tạo giọng (TTS)</span><input id="tts-model" list="tts-models" maxlength="200" placeholder="Dùng cấu hình máy chủ"><datalist id="tts-models"></datalist></label>
                 <label class="field"><span>Giọng đọc</span><select id="tts-voice" aria-describedby="tts-voice-description"><option value="">Dùng giọng mặc định trên máy chủ</option></select></label>
               </div>
+              <details class="advanced-config">
+                <summary>Model cho các role LLM khác</summary>
+                <div id="stage-models-extra-grid" class="form-grid"></div>
+              </details>
               <p id="tts-voice-description" class="muted">Giọng có sẵn và giọng clone đã lưu được lấy từ TTS server.</p>
               <button type="button" class="button" id="reload-provider-settings">Tải lại danh sách</button>
               <p id="provider-settings-status" class="muted" role="status"></p>

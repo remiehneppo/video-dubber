@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from dubber.core.config import load_config, load_config_mapping
-from dubber.core.concurrency import ProviderConcurrency
+from dubber.core.concurrency import ProviderConcurrency, role_concurrency_limits
 from dubber.core.enums import JobStatus, StageName, StageStatus
 from dubber.core.io import read_json, write_json_atomic
 from dubber.core.paths import WorkspacePaths
@@ -56,6 +56,7 @@ class RunOptions:
     tts_model: str | None = None
     tts_voice: str | None = None
     video_title: str | None = None
+    stage_model_overrides: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -84,6 +85,7 @@ class JobManager:
     ) -> None:
         self.ffmpeg = ffmpeg or FFmpegAdapter()
         self.provider_bundle = provider_bundle
+        self._owns_provider_bundle = provider_bundle is None
         self.provider_mode = "mock"
         self.concurrency = concurrency
         self.tts_review_handler = tts_review_handler
@@ -95,8 +97,6 @@ class JobManager:
 
     def _run(self, options: RunOptions, *, stop_after: StageName | None = None) -> RunSummary:
         config = load_config(options.config_path or Path("config.example.yaml"))
-        if self.concurrency is None:
-            self.concurrency = ProviderConcurrency(config.runtime)
         effective_domain = options.domain or config.project.domain
         effective_profile = options.domain_profile if options.domain_profile is not None else config.project.domain_profile
         config = replace(
@@ -107,6 +107,14 @@ class JobManager:
             tts_service=replace(config.tts_service, model=options.tts_model or config.tts_service.model,
                                 voice=options.tts_voice or config.tts_service.voice),
         )
+        for role, model_name in options.stage_model_overrides:
+            if model_name:
+                config = config.with_stage_model_override(role, model=model_name)
+        if self.concurrency is None:
+            self.concurrency = ProviderConcurrency(
+                config.runtime,
+                role_limits=role_concurrency_limits(config),
+            )
         if options.provider_mode not in {"mock", "openai_compatible"}:
             raise ValueError(f"Unsupported provider-mode: {options.provider_mode}")
         self.provider_mode = options.provider_mode
@@ -163,7 +171,10 @@ class JobManager:
         config = self._load_resolved_config(paths)
         self._persist_resolved_snapshot_if_missing(paths, config)
         if self.concurrency is None:
-            self.concurrency = ProviderConcurrency(config.runtime)
+            self.concurrency = ProviderConcurrency(
+                config.runtime,
+                role_limits=role_concurrency_limits(config),
+            )
         self._restore_provider_context(paths, config)
         ctx = self._context(paths, store, manifest, config)
         (paths.root / ".pause-requested").unlink(missing_ok=True)
@@ -396,6 +407,8 @@ class JobManager:
             ctx.store.mark_job(JobStatus.FAILED, error=str(exc))
             ctx.store.save()
             raise
+        finally:
+            self._close_owned_provider_bundle()
         ctx.store.mark_job(JobStatus.COMPLETED)
         ctx.store.save()
         ctx.manifest.save()
@@ -405,6 +418,14 @@ class JobManager:
             output_video=ctx.paths.to_relative(output_video),
             workspace=str(ctx.paths.root),
         )
+
+    def _close_owned_provider_bundle(self) -> None:
+        if not self._owns_provider_bundle or self.provider_bundle is None:
+            return
+        close_fn = getattr(self.provider_bundle, "close", None)
+        if callable(close_fn):
+            close_fn()
+        self.provider_bundle = None
 
     def _first_invalid_stage(self, ctx: StageContext) -> StageName | None:
         return self._find_first_invalid_stage(ctx, invalidate_missing_artifacts=True)
@@ -595,54 +616,54 @@ class JobManager:
         store = CheckpointStore.load(paths.job_state_file)
         manifest = ArtifactManifest.load(paths.manifest_file)
         config = self._load_resolved_config(paths)
+        if self.concurrency is None:
+            self.concurrency = ProviderConcurrency(
+                config.runtime,
+                role_limits=role_concurrency_limits(config),
+            )
         self._restore_provider_context(paths, config)
-        ctx = StageContext(
-            paths=paths,
-            store=store,
-            manifest=manifest,
-            ffmpeg=self.ffmpeg,
-            provider_mode=self.provider_mode,
-            provider_bundle=self.provider_bundle,
-            config=config,
-        )
-        copied_input = paths.resolve_relative(store.state.input_file)
-        duration_ms = self.ffmpeg.duration_ms(copied_input)
-        cue_file = "dubbing_cues.v3.json" if paths.artifact_path("dubbing_cues.v3.json").exists() else "dubbing_cues.v2.json"
-        cues = read_json(paths.artifact_path(cue_file))["cues"]
-        known_ids = {str(cue["cue_id"]) for cue in cues}
-        if not segment_ids or not set(segment_ids).issubset(known_ids):
-            raise ValueError("Unknown or empty segment ids")
-
-        checkpoint = SegmentCheckpointStore.load(paths.artifact_path("tts_segments.v1.json"))
-        for segment_id in segment_ids:
-            checkpoint.mark(segment_id, StageStatus.PENDING)
-        checkpoint.save()
-        store.mark_job(JobStatus.RUNNING)
-        store.save()
         try:
-            tts_audio = run_tts(ctx, duration_ms, tts_review_handler=self.tts_review_handler)
-            ctx.check_pause()
-            if workflow.wait_for_review(ctx, "audio"):
+            ctx = self._context(paths, store, manifest, config)
+            copied_input = paths.resolve_relative(store.state.input_file)
+            duration_ms = self.ffmpeg.duration_ms(copied_input)
+            cue_file = "dubbing_cues.v3.json" if paths.artifact_path("dubbing_cues.v3.json").exists() else "dubbing_cues.v2.json"
+            cues = read_json(paths.artifact_path(cue_file))["cues"]
+            known_ids = {str(cue["cue_id"]) for cue in cues}
+            if not segment_ids or not set(segment_ids).issubset(known_ids):
+                raise ValueError("Unknown or empty segment ids")
+
+            checkpoint = SegmentCheckpointStore.load(paths.artifact_path("tts_segments.v1.json"))
+            for segment_id in segment_ids:
+                checkpoint.mark(segment_id, StageStatus.PENDING)
+            checkpoint.save()
+            store.mark_job(JobStatus.RUNNING)
+            store.save()
+            try:
+                tts_audio = run_tts(ctx, duration_ms, tts_review_handler=self.tts_review_handler)
+                ctx.check_pause()
+                if workflow.wait_for_review(ctx, "audio"):
+                    return self._summary(ctx, JobStatus.WAITING_REVIEW)
+                output_video = run_mixing(ctx, copied_input, tts_audio, duration_ms)
+            except JobPaused:
+                store.mark_job(JobStatus.PAUSED)
+                store.save()
+                return self._summary(ctx, JobStatus.PAUSED)
+            except TTSReviewPending:
+                progress = store.state.stages[StageName.TTS]
+                store.mark_stage(StageName.TTS, StageStatus.WAITING_REVIEW, done=progress.done, total=progress.total)
+                store.mark_job(JobStatus.WAITING_REVIEW)
+                store.save()
                 return self._summary(ctx, JobStatus.WAITING_REVIEW)
-            output_video = run_mixing(ctx, copied_input, tts_audio, duration_ms)
-        except JobPaused:
-            store.mark_job(JobStatus.PAUSED)
+            except Exception as exc:
+                store.mark_job(JobStatus.FAILED, error=str(exc))
+                store.save()
+                raise
+            store.mark_job(JobStatus.COMPLETED)
             store.save()
-            return self._summary(ctx, JobStatus.PAUSED)
-        except TTSReviewPending:
-            progress = store.state.stages[StageName.TTS]
-            store.mark_stage(StageName.TTS, StageStatus.WAITING_REVIEW, done=progress.done, total=progress.total)
-            store.mark_job(JobStatus.WAITING_REVIEW)
-            store.save()
-            return self._summary(ctx, JobStatus.WAITING_REVIEW)
-        except Exception as exc:
-            store.mark_job(JobStatus.FAILED, error=str(exc))
-            store.save()
-            raise
-        store.mark_job(JobStatus.COMPLETED)
-        store.save()
-        manifest.save()
-        return RunSummary(job_id=job_id, status=JobStatus.COMPLETED.value, output_video=paths.to_relative(output_video), workspace=str(paths.root))
+            manifest.save()
+            return RunSummary(job_id=job_id, status=JobStatus.COMPLETED.value, output_video=paths.to_relative(output_video), workspace=str(paths.root))
+        finally:
+            self._close_owned_provider_bundle()
 
     def _validate_input(self, input_path: Path, allowed_extensions: list[str], max_file_size_mb: int) -> None:
         if not input_path.exists():
@@ -691,6 +712,11 @@ class JobManager:
                 values = snapshot.setdefault(section, {})
                 if isinstance(values, dict):
                     values["api_key"] = getattr(live_config, section).api_key
+            raw_stage_models = snapshot.get("stage_models")
+            if isinstance(raw_stage_models, dict):
+                for role, values in raw_stage_models.items():
+                    if isinstance(values, dict) and role in live_config.stage_models:
+                        values["api_key"] = live_config.stage_models[role].api_key
             config = load_config_mapping(snapshot)
         else:
             config = load_config(config_path)
@@ -778,7 +804,10 @@ class BatchManager:
     def run(self, options: BatchOptions) -> BatchSummary:
         config_path = options.config_path or Path("config.example.yaml")
         config = load_config(config_path)
-        concurrency = ProviderConcurrency(config.runtime)
+        concurrency = ProviderConcurrency(
+            config.runtime,
+            role_limits=role_concurrency_limits(config),
+        )
         inputs = self.scan_inputs(options.input_dir, config.input.allowed_extensions)
         if not inputs:
             raise ValueError("No supported video files found in input directory")
@@ -877,7 +906,10 @@ class BatchManager:
     ) -> BatchSummary:
         root, state = self._load(workspace_dir, batch_id)
         config = self._batch_config(state)
-        concurrency = ProviderConcurrency(config.runtime)
+        concurrency = ProviderConcurrency(
+            config.runtime,
+            role_limits=role_concurrency_limits(config),
+        )
         jobs = list(state["jobs"])
         selected = [
             job for job in jobs
@@ -1138,7 +1170,13 @@ class BatchManager:
             concurrency=concurrency,
         )
         review = bool(state["glossary_review"])
-        run_glossary(ctx, glossary_review=review)
+        try:
+            run_glossary(ctx, glossary_review=review)
+        finally:
+            if provider_bundle is not None:
+                close_fn = getattr(provider_bundle, "close", None)
+                if callable(close_fn):
+                    close_fn()
         source = shared_paths.artifact_path("glossary.draft.json" if review else "glossary.locked.json")
         target = root / "artifacts" / source.name
         shutil.copy2(source, target)

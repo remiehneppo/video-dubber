@@ -10,6 +10,7 @@ from typing import Sequence
 
 from dubber.core.enums import JobStatus, StageName
 from dubber.core.io import read_json, write_json_atomic
+from dubber.core.models import LLM_STAGE_ROLES
 from dubber.orchestrator.artifact_manifest import ArtifactManifest
 from dubber.pipeline.job_manager import BatchManager, BatchOptions, JobManager, RunOptions
 from dubber.pipeline.review_session import TerminalReviewSession, _chronological_review_cues
@@ -49,6 +50,15 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--no-glossary-review", action="store_false", dest="glossary_review")
     run_parser.add_argument("--crash-stage", choices=[stage.value for stage in StageName])
     run_parser.add_argument("--crash-after-segments", type=int)
+    run_parser.add_argument("--translation-model", help="Override model for the translation LLM role")
+    run_parser.add_argument("--semantic-gate-model", help="Override model for the semantic_gate LLM role")
+    run_parser.add_argument(
+        "--stage-model",
+        action="append",
+        default=[],
+        metavar="ROLE=MODEL",
+        help=f"Override model for an LLM role ({', '.join(LLM_STAGE_ROLES)})",
+    )
     run_parser.set_defaults(handler=cmd_run)
 
     resume_parser = subparsers.add_parser("resume")
@@ -160,11 +170,36 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _parse_stage_model_overrides(args: argparse.Namespace) -> tuple[tuple[str, str], ...]:
+    overrides: dict[str, str] = {}
+    for entry in getattr(args, "stage_model", None) or []:
+        if "=" not in entry:
+            raise ValueError(f"Invalid --stage-model {entry!r}; expected ROLE=MODEL")
+        role, model_name = entry.split("=", 1)
+        role = role.strip()
+        model_name = model_name.strip()
+        if role not in LLM_STAGE_ROLES:
+            raise ValueError(
+                f"Unsupported stage model role {role!r}; choose from: {', '.join(LLM_STAGE_ROLES)}"
+            )
+        if not model_name:
+            raise ValueError(f"--stage-model for {role!r} must include a non-empty model name")
+        overrides[role] = model_name
+    translation_model = getattr(args, "translation_model", None)
+    if translation_model:
+        overrides["translation"] = str(translation_model).strip()
+    semantic_gate_model = getattr(args, "semantic_gate_model", None)
+    if semantic_gate_model:
+        overrides["semantic_gate"] = str(semantic_gate_model).strip()
+    return tuple(overrides.items())
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     from dubber.tts.web_review import PersistentTTSReviewHandler
     handler = PersistentTTSReviewHandler() if getattr(args, "review_workflow", False) else TerminalTTSReviewHandler().review
     manager = JobManager(tts_review_handler=handler)
     try:
+        stage_model_overrides = _parse_stage_model_overrides(args)
         summary = manager.run(
             RunOptions(
                 input_path=Path(args.input),
@@ -177,6 +212,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 review_workflow=bool(getattr(args, "review_workflow", False)),
                 crash_stage=args.crash_stage,
                 crash_after_segments=args.crash_after_segments,
+                stage_model_overrides=stage_model_overrides,
             )
         )
         if not bool(getattr(args, "review_workflow", False)):

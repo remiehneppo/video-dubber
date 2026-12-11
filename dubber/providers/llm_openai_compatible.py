@@ -6,6 +6,7 @@ from typing import Any
 
 import httpx
 
+from dubber.core.models import LLMSamplingParams
 from dubber.providers.retry import request_with_retries
 from dubber.llm.schema import schema_errors
 
@@ -46,6 +47,23 @@ class LLMStructuredResult(dict[str, Any]):
         self.network_attempts = network_attempts
 
 
+class LLMTextResult(str):
+    usage: dict[str, Any]
+    network_attempts: int
+
+    def __new__(
+        cls,
+        value: str,
+        *,
+        usage: dict[str, Any] | None = None,
+        network_attempts: int = 1,
+    ) -> LLMTextResult:
+        instance = super().__new__(cls, value)
+        instance.usage = usage or {}
+        instance.network_attempts = network_attempts
+        return instance
+
+
 class OpenAICompatibleLLMProvider:
     def __init__(
         self,
@@ -75,6 +93,56 @@ class OpenAICompatibleLLMProvider:
             response_description="Structured JSON response",
         )
 
+    async def complete_text(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        repeat_penalty: float | None = None,
+        max_tokens: int | None = None,
+        sampling: LLMSamplingParams | None = None,
+    ) -> LLMTextResult:
+        client = self.client or httpx.AsyncClient(timeout=self.request_timeout_sec)
+        created_client = self.client is None
+        try:
+            effective_sampling = sampling or LLMSamplingParams(
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                repeat_penalty=repeat_penalty,
+                max_tokens=max_tokens,
+            )
+            payload: dict[str, Any] = {
+                "model": self.model,
+                "messages": messages,
+                **effective_sampling.to_payload_dict(
+                    default_temperature=0.0,
+                    default_max_tokens=max_tokens,
+                ),
+            }
+
+            async def request() -> httpx.Response:
+                return await client.post(
+                    f"{self.base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                    json=payload,
+                )
+
+            response = await request_with_retries(
+                request,
+                provider="llm",
+                max_attempts=self.max_attempts,
+                retry_delay_sec=self.retry_delay_sec,
+            )
+            content = self._extract_content(response).strip()
+            usage = self._extract_usage(response)
+            return LLMTextResult(content, usage=usage, network_attempts=1)
+        finally:
+            if created_client:
+                await client.aclose()
+
     async def complete_structured_json(
         self,
         system_prompt: str,
@@ -85,6 +153,7 @@ class OpenAICompatibleLLMProvider:
         response_description: str,
         max_tokens: int | None = None,
         schema_mode: str = "lean_fallback",
+        sampling: LLMSamplingParams | None = None,
     ) -> dict[str, Any]:
         client = self.client or httpx.AsyncClient(timeout=self.request_timeout_sec)
         created_client = self.client is None
@@ -101,6 +170,7 @@ class OpenAICompatibleLLMProvider:
                 response_name=response_name,
                 response_description=response_description,
                 max_tokens=max_tokens,
+                sampling=sampling,
             )
             usage = self._extract_usage(response)
             try:
@@ -117,6 +187,7 @@ class OpenAICompatibleLLMProvider:
                     response_name=response_name,
                     response_description=response_description,
                     max_tokens=max_tokens,
+                    sampling=sampling,
                 )
                 usage = self._merge_usage(usage, self._extract_usage(response))
                 try:
@@ -144,14 +215,19 @@ class OpenAICompatibleLLMProvider:
         response_name: str,
         response_description: str,
         max_tokens: int | None,
+        sampling: LLMSamplingParams | None = None,
     ) -> httpx.Response:
+        effective_sampling = sampling or LLMSamplingParams(max_tokens=max_tokens)
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            "temperature": 0,
+            **effective_sampling.to_payload_dict(
+                default_temperature=0.0,
+                default_max_tokens=max_tokens,
+            ),
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {
@@ -162,8 +238,6 @@ class OpenAICompatibleLLMProvider:
                 },
             },
         }
-        if max_tokens is not None:
-            payload["max_tokens"] = max_tokens
 
         async def request() -> httpx.Response:
             return await client.post(

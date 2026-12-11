@@ -32,3 +32,24 @@ class StageName(str, Enum):
     TTS = "tts"
     MIXING = "mixing"
 
+
+class LLMRole(str, Enum):
+    GLOSSARY = "glossary"
+    SOURCE_NORMALIZATION = "source_normalization"
+    BOUNDARY = "boundary"
+    TRANSLATION = "translation"
+    SEMANTIC_GATE = "semantic_gate"
+    SEMANTIC_RETRY = "semantic_retry"
+    TTS_REPHRASE = "tts_rephrase"
+    TTS_SEMANTIC_GATE = "tts_semantic_gate"
+
+
+class LLMProviderKind(str, Enum):
+    OPENAI_COMPATIBLE = "openai_compatible"
+    LLAMA_CPP_SERVER = "llama_cpp_server"
+
+
+class TranslationMode(str, Enum):
+    LLM_JSON = "llm_json"
+    MT_PLAIN = "mt_plain"
+

@@ -1,10 +1,18 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
-from dubber.core.enums import JobStatus, StageName, StageStatus
+from dubber.core.enums import (
+    JobStatus,
+    LLMProviderKind,
+    LLMRole,
+    StageName,
+    StageStatus,
+    TranslationMode,
+)
 
 
 def utc_now_iso() -> str:
@@ -143,13 +151,127 @@ class TranscriptSegmentationConfig:
     prefer_punctuation_split: bool = True
 
 
+LLM_STAGE_ROLES: tuple[str, ...] = tuple(role.value for role in LLMRole)
+_VALID_PROVIDERS: frozenset[str] = frozenset(kind.value for kind in LLMProviderKind)
+_VALID_MODES: frozenset[str] = frozenset(mode.value for mode in TranslationMode)
+
+
+@dataclass(frozen=True)
+class LLMSamplingParams:
+    temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+    repeat_penalty: float | None = None
+    max_tokens: int | None = None
+
+    def to_payload_dict(
+        self,
+        *,
+        default_temperature: float | None = None,
+        default_max_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        temp = self.temperature if self.temperature is not None else default_temperature
+        if temp is not None:
+            payload["temperature"] = float(temp)
+        if self.top_p is not None:
+            payload["top_p"] = float(self.top_p)
+        if self.top_k is not None:
+            payload["top_k"] = int(self.top_k)
+        if self.repeat_penalty is not None:
+            payload["repeat_penalty"] = float(self.repeat_penalty)
+        effective_max_tokens = self.max_tokens if self.max_tokens is not None else default_max_tokens
+        if effective_max_tokens is not None:
+            payload["max_tokens"] = int(effective_max_tokens)
+        return payload
+
+
 @dataclass(frozen=True)
 class LLMServiceConfig:
-    provider: str = "openai_compatible"
+    provider: str = LLMProviderKind.OPENAI_COMPATIBLE.value
     base_url: str = ""
     api_key: str = ""
     model: str = "gpt-4o-mini"
     temperature: float = 0.3
+
+
+@dataclass(frozen=True)
+class StageModelConfig:
+    provider: str = ""
+    mode: str = ""
+    base_url: str = ""
+    api_key: str = ""
+    model: str = ""
+    temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+    repeat_penalty: float | None = None
+    max_tokens: int | None = None
+    concurrency: int | None = None
+    model_path: str = ""
+    server_binary: str = "llama-server"
+    host: str = "127.0.0.1"
+    port: int = 0
+    ctx_size: int = 4096
+    gpu_layers: str = "auto"
+    parallel: int = 2
+    startup_timeout_sec: int = 120
+    extra_args: tuple[str, ...] = ()
+    prompt_style: str = "hy_mt"
+    prompt_template: str = ""
+    target_language: str = "Vietnamese"
+    include_glossary: bool = True
+    include_context: bool = True
+
+    @property
+    def sampling(self) -> LLMSamplingParams:
+        return LLMSamplingParams(
+            temperature=self.temperature,
+            top_p=self.top_p,
+            top_k=self.top_k,
+            repeat_penalty=self.repeat_penalty,
+            max_tokens=self.max_tokens,
+        )
+
+    def validate_for_role(self, role: str) -> None:
+        if role not in LLM_STAGE_ROLES:
+            raise ValueError(f"Unsupported stage model role: {role}")
+        if self.provider and self.provider not in _VALID_PROVIDERS:
+            raise ValueError(f"Unsupported stage_models.{role}.provider: {self.provider}")
+        if self.mode and self.mode not in _VALID_MODES:
+            raise ValueError(f"Unsupported stage_models.{role}.mode: {self.mode}")
+        if self.mode == TranslationMode.MT_PLAIN.value and role != LLMRole.TRANSLATION.value:
+            raise ValueError(f"stage_models.{role}.mode=mt_plain is only supported for translation")
+        if self.prompt_style not in {"hy_mt", "custom"}:
+            raise ValueError(f"Unsupported stage_models.{role}.prompt_style: {self.prompt_style}")
+        if self.prompt_style == "custom":
+            if not self.prompt_template.strip() or "{source_text}" not in self.prompt_template:
+                raise ValueError(
+                    f"stage_models.{role}.prompt_template must be non-empty and contain '{{source_text}}' when prompt_style=custom"
+                )
+        if not 0 <= self.port <= 65535:
+            raise ValueError(f"stage_models.{role}.port must be between 0 and 65535, got {self.port!r}")
+        if self.ctx_size < 256:
+            raise ValueError(f"stage_models.{role}.ctx_size must be >= 256, got {self.ctx_size!r}")
+        if self.parallel < 1:
+            raise ValueError(f"stage_models.{role}.parallel must be >= 1, got {self.parallel!r}")
+        if self.startup_timeout_sec < 1:
+            raise ValueError(
+                f"stage_models.{role}.startup_timeout_sec must be >= 1, got {self.startup_timeout_sec!r}"
+            )
+        if self.concurrency is not None and self.concurrency < 1:
+            raise ValueError(f"stage_models.{role}.concurrency must be >= 1, got {self.concurrency!r}")
+        if self.max_tokens is not None and self.max_tokens < 1:
+            raise ValueError(f"stage_models.{role}.max_tokens must be >= 1, got {self.max_tokens!r}")
+        if self.top_k is not None and self.top_k < 1:
+            raise ValueError(f"stage_models.{role}.top_k must be >= 1, got {self.top_k!r}")
+
+
+@dataclass(frozen=True, kw_only=True)
+class ResolvedStageModelConfig(StageModelConfig):
+    role: str
+    inherited: bool
+    temperature: float
 
 
 @dataclass(frozen=True)
@@ -225,6 +347,63 @@ class DubberConfig:
     llm_service: LLMServiceConfig = field(default_factory=LLMServiceConfig)
     llm_optimization: LLMOptimizationConfig = field(default_factory=LLMOptimizationConfig)
     tts_service: TTSServiceConfig = field(default_factory=TTSServiceConfig)
+    stage_models: dict[str, StageModelConfig] = field(default_factory=dict)
+
+    def resolve_stage_model(self, role: str) -> ResolvedStageModelConfig:
+        if role not in LLM_STAGE_ROLES:
+            raise ValueError(f"Unsupported stage model role: {role}")
+        override = self.stage_models.get(role)
+        base_cfg = override or StageModelConfig()
+        base_cfg.validate_for_role(role)
+        provider = base_cfg.provider or self.llm_service.provider
+        if provider not in _VALID_PROVIDERS:
+            raise ValueError(f"Unsupported stage_models.{role}.provider: {provider}")
+        mode = base_cfg.mode or TranslationMode.LLM_JSON.value
+
+        fields_dict = asdict(base_cfg)
+        fields_dict["extra_args"] = base_cfg.extra_args
+        if provider == LLMProviderKind.LLAMA_CPP_SERVER.value:
+            model = base_cfg.model or (Path(base_cfg.model_path).name if base_cfg.model_path else "")
+            fields_dict.update({
+                "provider": provider,
+                "mode": mode,
+                "base_url": "",
+                "api_key": "",
+                "model": model,
+                "temperature": (
+                    base_cfg.temperature
+                    if base_cfg.temperature is not None
+                    else (0.7 if mode == TranslationMode.MT_PLAIN.value else 0.0)
+                ),
+            })
+        else:
+            fields_dict.update({
+                "provider": provider,
+                "mode": mode,
+                "base_url": base_cfg.base_url or self.llm_service.base_url,
+                "api_key": base_cfg.api_key or self.llm_service.api_key,
+                "model": base_cfg.model or self.llm_service.model,
+                "temperature": (
+                    base_cfg.temperature
+                    if base_cfg.temperature is not None
+                    else (0.7 if mode == TranslationMode.MT_PLAIN.value else self.llm_service.temperature)
+                ),
+            })
+
+        return ResolvedStageModelConfig(
+            role=role,
+            inherited=override is None,
+            **fields_dict,
+        )
+
+    def with_stage_model_override(self, role: str, **updates: object) -> DubberConfig:
+        if role not in LLM_STAGE_ROLES:
+            raise ValueError(f"Unsupported stage model role: {role}")
+        current = self.stage_models.get(role, StageModelConfig())
+        updated_stage = replace(current, **updates)
+        new_stage_models = dict(self.stage_models)
+        new_stage_models[role] = updated_stage
+        return replace(self, stage_models=new_stage_models)
 
 
 @dataclass(frozen=True)

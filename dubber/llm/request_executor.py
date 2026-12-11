@@ -3,13 +3,16 @@ from __future__ import annotations
 import inspect
 import json
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 from threading import Lock
 from typing import Any
 
 from dubber.core.io import read_json, write_json_atomic
-from dubber.core.models import LLMOptimizationConfig
+from dubber.core.models import LLMOptimizationConfig, LLMSamplingParams, ResolvedStageModelConfig
 
+
+DEFAULT_TEXT_MAX_TOKENS = 512
 
 FLOW_MAX_TOKENS = {
     "glossary": 4_096,
@@ -49,13 +52,32 @@ class LLMRequestExecutor:
         *,
         artifacts_dir: Path | None = None,
         raw_dir: Path | None = None,
+        provider_resolver: Callable[[str], object] | None = None,
+        stage_model_resolver: Callable[[str], ResolvedStageModelConfig] | None = None,
     ) -> None:
         self.provider = provider
         self.config = config
         self.artifacts_dir = artifacts_dir
         self.raw_dir = raw_dir
+        self.provider_resolver = provider_resolver
+        self.stage_model_resolver = stage_model_resolver
         self._lock = Lock()
         self._ledger = self._load_ledger()
+
+    def _provider_for(self, flow: str) -> object:
+        if self.provider_resolver is not None:
+            resolved = self.provider_resolver(flow)
+            if resolved is not None:
+                return resolved
+        return self.provider
+
+    def _stage_model_for(self, flow: str) -> ResolvedStageModelConfig | None:
+        if self.stage_model_resolver is None:
+            return None
+        try:
+            return self.stage_model_resolver(flow)
+        except ValueError:
+            return None
 
     async def execute(
         self,
@@ -68,7 +90,16 @@ class LLMRequestExecutor:
         response_description: str,
         unit_ids: list[str] | None = None,
     ) -> dict[str, Any]:
-        max_tokens = FLOW_MAX_TOKENS.get(flow, 2_048)
+        provider = self._provider_for(flow)
+        provider_model = str(getattr(provider, "model", ""))
+        stage_model = self._stage_model_for(flow)
+        default_max_tokens = FLOW_MAX_TOKENS.get(flow, 2_048)
+        if stage_model is not None and not stage_model.inherited:
+            sampling = stage_model.sampling
+            max_tokens = stage_model.max_tokens if stage_model.max_tokens is not None else default_max_tokens
+        else:
+            sampling = LLMSamplingParams(temperature=0.0, max_tokens=default_max_tokens)
+            max_tokens = default_max_tokens
         prompt_chars = len(system_prompt) + len(user_prompt)
         embedded_system_prompt = self._embedded_schema_prompt(system_prompt, schema, response_name)
         effective_schema_mode = self.config.schema_mode if self.config.enabled else "embedded"
@@ -81,12 +112,12 @@ class LLMRequestExecutor:
 
         def request_shape(prompt: str) -> dict[str, object]:
             return {
-                "model": str(getattr(self.provider, "model", "")),
+                "model": provider_model,
                 "messages": [
                     {"role": "system", "content": prompt},
                     {"role": "user", "content": user_prompt},
                 ],
-                "temperature": 0,
+                **sampling.to_payload_dict(default_temperature=0.0, default_max_tokens=max_tokens),
                 "response_format": {
                     "type": "json_schema",
                     "json_schema": {
@@ -96,7 +127,6 @@ class LLMRequestExecutor:
                         "strict": True,
                     },
                 },
-                "max_tokens": max_tokens,
             }
 
         lean_request_bytes = len(
@@ -121,6 +151,7 @@ class LLMRequestExecutor:
             )
             self._record(
                 flow=flow,
+                model=provider_model,
                 prompt_chars=budget_prompt_chars,
                 request_bytes=budget_request_bytes,
                 max_tokens=max_tokens,
@@ -133,17 +164,20 @@ class LLMRequestExecutor:
             )
             raise error
 
-        kwargs = {
+        kwargs: dict[str, Any] = {
             "response_name": response_name,
             "response_description": response_description,
             "max_tokens": max_tokens,
             "schema_mode": effective_schema_mode,
         }
+        if stage_model is not None and not stage_model.inherited:
+            kwargs["sampling"] = sampling
         try:
-            result = await self._call_provider(system_prompt, user_prompt, schema, kwargs)
+            result = await self._call_provider(provider, system_prompt, user_prompt, schema, kwargs)
         except BaseException as exc:
             self._record(
                 flow=flow,
+                model=provider_model,
                 prompt_chars=budget_prompt_chars if effective_schema_mode == "embedded" else prompt_chars,
                 request_bytes=budget_request_bytes if effective_schema_mode == "embedded" else lean_request_bytes,
                 max_tokens=max_tokens,
@@ -174,6 +208,7 @@ class LLMRequestExecutor:
             network_attempts = max(2, network_attempts)
         self._record(
             flow=flow,
+            model=provider_model,
             prompt_chars=recorded_prompt_chars,
             request_bytes=recorded_request_bytes,
             max_tokens=max_tokens,
@@ -186,20 +221,111 @@ class LLMRequestExecutor:
         )
         return dict(result)
 
+    async def execute_text(
+        self,
+        flow: str,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        repeat_penalty: float | None = None,
+        max_tokens: int | None = None,
+        sampling: LLMSamplingParams | None = None,
+        unit_ids: list[str] | None = None,
+    ) -> str:
+        provider = self._provider_for(flow)
+        provider_model = str(getattr(provider, "model", ""))
+        stage_model = self._stage_model_for(flow)
+        effective_sampling = sampling or (
+            LLMSamplingParams(
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                repeat_penalty=repeat_penalty,
+                max_tokens=max_tokens,
+            )
+            if any(value is not None for value in (temperature, top_p, top_k, repeat_penalty, max_tokens))
+            else (stage_model.sampling if stage_model is not None else LLMSamplingParams())
+        )
+        effective_max_tokens = (
+            effective_sampling.max_tokens
+            if effective_sampling.max_tokens is not None
+            else DEFAULT_TEXT_MAX_TOKENS
+        )
+        prompt_chars = sum(len(str(msg.get("content", ""))) for msg in messages)
+        request_payload: dict[str, object] = {
+            "model": provider_model,
+            "messages": messages,
+            **effective_sampling.to_payload_dict(
+                default_temperature=0.0,
+                default_max_tokens=effective_max_tokens,
+            ),
+        }
+        request_bytes = len(
+            json.dumps(request_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+        try:
+            method = getattr(provider, "complete_text", None)
+            if not callable(method):
+                raise AttributeError("LLM provider does not support plain-text completion")
+            kwargs: dict[str, Any] = {
+                "temperature": effective_sampling.temperature,
+                "top_p": effective_sampling.top_p,
+                "top_k": effective_sampling.top_k,
+                "repeat_penalty": effective_sampling.repeat_penalty,
+                "max_tokens": effective_max_tokens,
+                "sampling": effective_sampling,
+            }
+            signature = inspect.signature(method)
+            accepted = {name: value for name, value in kwargs.items() if name in signature.parameters}
+            result = await method(messages, **accepted)
+        except BaseException as exc:
+            self._record(
+                flow=flow,
+                model=provider_model,
+                prompt_chars=prompt_chars,
+                request_bytes=request_bytes,
+                max_tokens=effective_max_tokens,
+                usage={},
+                schema_fallback=False,
+                unit_ids=unit_ids or [],
+                network_attempts=max(1, int(getattr(exc, "network_attempts", 1))),
+                status="failed",
+                error_type=type(exc).__name__,
+            )
+            raise
+        text_result = str(result)
+        self._record(
+            flow=flow,
+            model=provider_model,
+            prompt_chars=prompt_chars,
+            request_bytes=request_bytes,
+            max_tokens=effective_max_tokens,
+            usage=dict(getattr(result, "usage", {}) or {}),
+            schema_fallback=False,
+            unit_ids=unit_ids or [],
+            network_attempts=max(1, int(getattr(result, "network_attempts", 1))),
+            status="completed",
+            error_type="",
+        )
+        return text_result
+
     async def _call_provider(
         self,
+        provider: object,
         system_prompt: str,
         user_prompt: str,
         schema: dict[str, Any],
         kwargs: dict[str, Any],
     ) -> dict[str, Any]:
-        if hasattr(self.provider, "complete_structured_json"):
-            method = self.provider.complete_structured_json
+        if hasattr(provider, "complete_structured_json"):
+            method = provider.complete_structured_json
             signature = inspect.signature(method)
             accepted = {name: value for name, value in kwargs.items() if name in signature.parameters}
             result = await method(system_prompt, user_prompt, schema, **accepted)
-        elif hasattr(self.provider, "complete_json"):
-            result = await self.provider.complete_json(system_prompt, user_prompt, schema=schema)
+        elif hasattr(provider, "complete_json"):
+            result = await provider.complete_json(system_prompt, user_prompt, schema=schema)
         else:
             raise AttributeError("LLM provider does not support structured JSON completion")
         if not isinstance(result, dict):
@@ -216,6 +342,7 @@ class LLMRequestExecutor:
         self,
         *,
         flow: str,
+        model: str = "",
         prompt_chars: int,
         request_bytes: int,
         max_tokens: int,
@@ -233,6 +360,7 @@ class LLMRequestExecutor:
         cached_tokens = _cached_tokens(usage)
         entry: dict[str, object] = {
             "flow": flow,
+            "model": model,
             "prompt_chars": prompt_chars,
             "request_bytes": request_bytes,
             "max_tokens": max_tokens,

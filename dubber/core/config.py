@@ -1,11 +1,31 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import fields
 import os
 from pathlib import Path
 from typing import Any
 
-from dubber.core.models import ASRChunkingConfig, ASRServiceConfig, DubberConfig, DubbingCueConfig, InputConfig, LLMOptimizationConfig, LLMServiceConfig, MixingConfig, ProjectConfig, RuntimeConfig, SourceNormalizationConfig, SubtitleConfig, TranslationConfig, TranscriptSegmentationConfig, TTSServiceConfig, VadConfig
+from dubber.core.models import (
+    ASRChunkingConfig,
+    ASRServiceConfig,
+    DubberConfig,
+    DubbingCueConfig,
+    InputConfig,
+    LLM_STAGE_ROLES,
+    LLMOptimizationConfig,
+    LLMServiceConfig,
+    MixingConfig,
+    ProjectConfig,
+    RuntimeConfig,
+    SourceNormalizationConfig,
+    StageModelConfig,
+    SubtitleConfig,
+    TranslationConfig,
+    TranscriptSegmentationConfig,
+    TTSServiceConfig,
+    VadConfig,
+)
 
 
 def load_config(path: Path | str) -> DubberConfig:
@@ -46,7 +66,8 @@ def load_config_mapping(raw: dict[str, Any]) -> DubberConfig:
             "Unsupported tts_service config key: clause_pause_threshold_ms; "
             "sentence-first cues define semantic boundaries before TTS"
         )
-    return DubberConfig(
+    stage_models = _load_stage_models(raw.get("stage_models"))
+    config = DubberConfig(
         project=ProjectConfig(
             name=str(project.get("name", "video-dubber")),
             output_format=str(project.get("output_format", "mp4")),
@@ -183,7 +204,11 @@ def load_config_mapping(raw: dict[str, Any]) -> DubberConfig:
             semantic_min_token_recall=float(tts_service.get("semantic_min_token_recall", 0.85)),
             semantic_retry_attempts=int(tts_service.get("semantic_retry_attempts", 3)),
         ),
+        stage_models=stage_models,
     )
+    for role in config.stage_models:
+        config.resolve_stage_model(role)
+    return config
 
 
 def _vad_mode(values: dict[str, Any]) -> str:
@@ -198,6 +223,99 @@ def _reject_unknown_keys(values: dict[str, Any], allowed: set[str], section: str
     unknown = sorted(set(values) - allowed)
     if unknown:
         raise ValueError(f"Unsupported {section} config keys: {', '.join(unknown)}")
+
+
+_STAGE_MODEL_ALLOWED_KEYS = {field.name for field in fields(StageModelConfig)}
+
+
+def _load_stage_models(raw: Any) -> dict[str, StageModelConfig]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("stage_models must be a mapping")
+    unknown_roles = sorted(set(str(key) for key in raw) - set(LLM_STAGE_ROLES))
+    if unknown_roles:
+        raise ValueError(f"Unsupported stage_models roles: {', '.join(unknown_roles)}")
+    parsed: dict[str, StageModelConfig] = {}
+    for role, values in raw.items():
+        if values is None:
+            continue
+        if not isinstance(values, dict):
+            raise ValueError(f"stage_models.{role} must be a mapping")
+        _reject_unknown_keys(values, _STAGE_MODEL_ALLOWED_KEYS, f"stage_models.{role}")
+
+        port = _int_field(values, "port", 0, f"stage_models.{role}")
+        ctx_size = _int_field(values, "ctx_size", 4096, f"stage_models.{role}")
+        parallel = _positive_int_field(values, "parallel", 2, f"stage_models.{role}")
+        startup_timeout_sec = _positive_int_field(values, "startup_timeout_sec", 120, f"stage_models.{role}")
+        concurrency = _optional_positive_int(values, "concurrency", f"stage_models.{role}")
+        max_tokens = _optional_positive_int(values, "max_tokens", f"stage_models.{role}")
+        top_k = _optional_positive_int(values, "top_k", f"stage_models.{role}")
+
+        temperature = (
+            float(values["temperature"])
+            if values.get("temperature") is not None
+            else None
+        )
+        top_p = float(values["top_p"]) if values.get("top_p") is not None else None
+        repeat_penalty = (
+            float(values["repeat_penalty"])
+            if values.get("repeat_penalty") is not None
+            else None
+        )
+        raw_extra_args = values.get("extra_args", ())
+        if raw_extra_args is None:
+            raw_extra_args = ()
+        if not isinstance(raw_extra_args, (list, tuple)) or any(not isinstance(item, str) for item in raw_extra_args):
+            raise ValueError(f"stage_models.{role}.extra_args must be a list of strings")
+
+        raw_gpu_layers = values.get("gpu_layers", "auto")
+        if isinstance(raw_gpu_layers, bool):
+            raise ValueError(f"stage_models.{role}.gpu_layers must be an integer, 'auto', or 'all'")
+
+        stage_cfg = StageModelConfig(
+            provider=str(values.get("provider", "")),
+            mode=str(values.get("mode", "")),
+            base_url=str(values.get("base_url", "")),
+            api_key=str(values.get("api_key", "")),
+            model=str(values.get("model", "")),
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            repeat_penalty=repeat_penalty,
+            max_tokens=max_tokens,
+            concurrency=concurrency,
+            model_path=str(values.get("model_path", "")),
+            server_binary=str(values.get("server_binary", "llama-server")),
+            host=str(values.get("host", "127.0.0.1")),
+            port=port,
+            ctx_size=ctx_size,
+            gpu_layers=str(raw_gpu_layers),
+            parallel=parallel,
+            startup_timeout_sec=startup_timeout_sec,
+            extra_args=tuple(raw_extra_args),
+            prompt_style=str(values.get("prompt_style", "hy_mt")),
+            prompt_template=str(values.get("prompt_template", "")),
+            target_language=str(values.get("target_language", "Vietnamese")),
+            include_glossary=bool(values.get("include_glossary", True)),
+            include_context=bool(values.get("include_context", True)),
+        )
+        stage_cfg.validate_for_role(str(role))
+        parsed[str(role)] = stage_cfg
+    return parsed
+
+
+def _int_field(values: dict[str, Any], name: str, default: int, section: str) -> int:
+    value = values.get(name, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{section}.{name} must be an integer, got {value!r}")
+    return value
+
+
+def _optional_positive_int(values: dict[str, Any], name: str, section: str) -> int | None:
+    if values.get(name) is None:
+        return None
+    return _positive_int_field(values, name, 1, section)
 
 
 def _load_asr_chunking_config(values: dict[str, Any]) -> ASRChunkingConfig:
