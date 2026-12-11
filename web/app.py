@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import logging
 import os
 import shutil
 import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -32,7 +34,9 @@ from web.video_download import (
 )
 from web.provider_settings import NAME_PATTERN, ProviderSelection, provider_catalog
 
+from dubber.core.concurrency import ProviderConcurrency, role_concurrency_limits
 from dubber.core.config import load_config
+from dubber.core.models import DubberConfig
 from dubber.core.job_control import JobBusy, job_lock
 from dubber.core.job_index import load_or_refresh_search_index, match_job_index
 from dubber.core.job_metadata import (
@@ -79,6 +83,76 @@ logger = logging.getLogger(__name__)
 _DEFAULT_DOWNLOAD_YOUTUBE = download_youtube
 _DEFAULT_FETCH_YOUTUBE_TITLE = fetch_youtube_title
 _DEFAULT_FETCH_YOUTUBE_METADATA = fetch_youtube_metadata
+_DEFAULT_JOB_MANAGER = JobManager
+_ACTIVE_WEB_CONCURRENCY = threading.local()
+
+
+class WebRuntimeGovernor:
+    """Process-wide execution bounds for background web jobs and provider calls."""
+
+    def __init__(self, config_path: Path | None = None, *, inline: bool | None = None) -> None:
+        try:
+            config = load_config(config_path or Path("config.example.yaml"))
+        except (OSError, ValueError):
+            config = DubberConfig()
+        self.max_parallel_jobs = max(1, int(config.runtime.max_parallel_jobs))
+        self.job_slots = threading.BoundedSemaphore(self.max_parallel_jobs)
+        self.concurrency = ProviderConcurrency(
+            config.runtime,
+            role_limits=role_concurrency_limits(config),
+        )
+        self._inline = bool(os.environ.get("PYTEST_CURRENT_TEST")) if inline is None else bool(inline)
+        self._executor_lock = threading.Lock()
+        self._executor: concurrent.futures.ThreadPoolExecutor | None = None
+
+    def submit(self, fn, *args, **kwargs) -> concurrent.futures.Future:
+        with self._executor_lock:
+            if self._executor is None:
+                self._executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=self.max_parallel_jobs,
+                    thread_name_prefix="dubber-job",
+                )
+            executor = self._executor
+        return executor.submit(_run_governed, self, fn, *args, **kwargs)
+
+    def schedule(self, background_tasks: BackgroundTasks, fn, *args, **kwargs) -> None:
+        if self._inline:
+            background_tasks.add_task(_run_governed, self, fn, *args, **kwargs)
+        else:
+            background_tasks.add_task(self.submit, fn, *args, **kwargs)
+
+    def shutdown(self, *, wait: bool = False) -> None:
+        with self._executor_lock:
+            executor = self._executor
+            self._executor = None
+        if executor is not None:
+            executor.shutdown(wait=wait)
+
+
+def _run_governed(governor: WebRuntimeGovernor, fn, *args, **kwargs) -> None:
+    previous = getattr(_ACTIVE_WEB_CONCURRENCY, "value", None)
+    _ACTIVE_WEB_CONCURRENCY.value = governor.concurrency
+    try:
+        with governor.job_slots:
+            fn(*args, **kwargs)
+    finally:
+        _ACTIVE_WEB_CONCURRENCY.value = previous
+
+
+def _cleanup_stale_uploads(workspace: Path, *, max_age_sec: int = 86_400) -> int:
+    upload_dir = workspace / "_uploads"
+    if not upload_dir.is_dir():
+        return 0
+    cutoff = time.time() - max_age_sec
+    removed = 0
+    for entry in upload_dir.iterdir():
+        try:
+            if entry.is_file() and not entry.is_symlink() and entry.stat().st_mtime < cutoff:
+                entry.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 def _cache_youtube_title(
@@ -192,18 +266,25 @@ def create_app(
     app_started_at = datetime.now(timezone.utc)
     trusted_roots = _resolve_trusted_dirs(trusted_dirs)
     selected_config_path = Path(config_path) if config_path is not None else None
+    governor = WebRuntimeGovernor(selected_config_path)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            _cleanup_stale_uploads(workspace)
         if auto_hydrate and not os.environ.get("PYTEST_CURRENT_TEST"):
             threading.Thread(
                 target=hydrate_workspace_youtube_titles,
                 args=(workspace,),
                 daemon=True,
             ).start()
-        yield
+        try:
+            yield
+        finally:
+            governor.shutdown(wait=False)
 
     app = FastAPI(title="Video Dubber Studio", lifespan=lifespan)
+    app.state.governor = governor
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -307,7 +388,8 @@ def create_app(
             tags=tags,
             notes=notes,
         )
-        background_tasks.add_task(
+        governor.schedule(
+            background_tasks,
             _run_source_job,
             workspace,
             input_path,
@@ -368,7 +450,8 @@ def create_app(
             tags=tags,
             notes=notes,
         )
-        background_tasks.add_task(
+        governor.schedule(
+            background_tasks,
             _run_url_job,
             workspace,
             payload,
@@ -539,7 +622,8 @@ def create_app(
             tags=parsed_tags,
             notes=cleaned_notes,
         )
-        background_tasks.add_task(
+        governor.schedule(
+            background_tasks,
             _run_uploaded_job,
             workspace,
             upload_path,
@@ -756,7 +840,7 @@ def create_app(
             store = CheckpointStore.load(job_dir / "job_state.json")
             store.mark_job(JobStatus.RUNNING)
             store.save()
-            background_tasks.add_task(_resume_job, workspace, job_id, from_stage, no_cache)
+            governor.schedule(background_tasks, _resume_job, workspace, job_id, from_stage, no_cache)
         return JSONResponse(
             status_code=202,
             content={
@@ -901,7 +985,7 @@ def create_app(
             except (FileNotFoundError, ValueError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             if should_resume and newly_decided:
-                background_tasks.add_task(_resume_job, workspace, job_id, None, False)
+                governor.schedule(background_tasks, _resume_job, workspace, job_id, None, False)
             return JSONResponse(
                 status_code=202 if should_resume and newly_decided else 200,
                 content={
@@ -948,12 +1032,29 @@ def create_app(
             store.save()
             return {"job_id": job_id, "review": artifact, "provider_calls": 0}
 
-    register_studio_routes(app, workspace, _job_dir, _web_job_manager)
+    register_studio_routes(
+        app,
+        workspace,
+        _job_dir,
+        lambda: _web_job_manager(governor.concurrency),
+        schedule_job=governor.schedule,
+    )
     return app
 
 
-def _web_job_manager() -> JobManager:
-    manager = JobManager()
+def _web_job_manager(concurrency: ProviderConcurrency | None = None) -> JobManager:
+    effective_concurrency = (
+        concurrency if concurrency is not None else getattr(_ACTIVE_WEB_CONCURRENCY, "value", None)
+    )
+    if JobManager is _DEFAULT_JOB_MANAGER:
+        manager = JobManager(concurrency=effective_concurrency)
+    else:
+        manager = JobManager()
+        if effective_concurrency is not None and getattr(manager, "concurrency", None) is None:
+            try:
+                manager.concurrency = effective_concurrency
+            except AttributeError:
+                pass
     manager.tts_review_handler = PersistentTTSReviewHandler()
     return manager
 

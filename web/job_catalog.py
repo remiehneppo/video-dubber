@@ -1,6 +1,7 @@
 """Job catalog, YouTube metadata cache/hydration, search, and summary helpers."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import logging
 import threading
 from collections.abc import Callable
@@ -10,7 +11,7 @@ from typing import Any
 from dubber.core.enums import JobSourceType, JobTitleSource
 from dubber.core.io import read_json, write_json_atomic
 from dubber.core.job_control import JobBusy, job_lock
-from dubber.core.job_index import load_or_refresh_search_index
+from dubber.core.job_index import load_job_heuristic_summary
 from dubber.core.job_metadata import (
     sanitize_job_title,
     sanitize_notes,
@@ -27,10 +28,29 @@ from web.video_download import YOUTUBE_FILENAME_PATTERN, YouTubeMetadata
 logger = logging.getLogger(__name__)
 UPLOAD_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
 _YOUTUBE_CACHE_LOCK = threading.Lock()
+_MAX_YT_CACHE_WORKSPACES = 16
+_YOUTUBE_META_FILE_CACHE: OrderedDict[str, tuple[int, int, dict[str, Any]]] = OrderedDict()
 
 
 def youtube_title_cache_file(workspace: Path) -> Path:
     return workspace / ".youtube_titles.json"
+
+
+def _read_youtube_cache_locked(cache_file: Path) -> dict[str, Any]:
+    if not cache_file.is_file():
+        return {}
+    st = cache_file.stat()
+    key = str(cache_file)
+    cached = _YOUTUBE_META_FILE_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        _YOUTUBE_META_FILE_CACHE.move_to_end(key)
+        return cached[2]
+    loaded = read_json(cache_file)
+    data = loaded if isinstance(loaded, dict) else {}
+    while len(_YOUTUBE_META_FILE_CACHE) >= _MAX_YT_CACHE_WORKSPACES:
+        _YOUTUBE_META_FILE_CACHE.popitem(last=False)
+    _YOUTUBE_META_FILE_CACHE[key] = (st.st_mtime_ns, st.st_size, data)
+    return data
 
 
 def cache_youtube_metadata(
@@ -46,9 +66,7 @@ def cache_youtube_metadata(
     cache_file = youtube_title_cache_file(workspace)
     with _YOUTUBE_CACHE_LOCK:
         try:
-            current = read_json(cache_file) if cache_file.is_file() else {}
-            if not isinstance(current, dict):
-                current = {}
+            current = dict(_read_youtube_cache_locked(cache_file))
             existing = current.get(video_id)
             if isinstance(existing, dict):
                 merged_title = sanitized_title or sanitize_job_title(existing.get("title"))
@@ -63,6 +81,7 @@ def cache_youtube_metadata(
             if entry and current.get(video_id) != entry:
                 current[video_id] = entry
                 write_json_atomic(cache_file, current)
+                _YOUTUBE_META_FILE_CACHE.pop(str(cache_file), None)
         except (OSError, ValueError) as exc:
             logger.debug("failed updating youtube cache %s: %s", cache_file, exc)
 
@@ -71,11 +90,9 @@ def lookup_youtube_meta_cache(workspace: Path, video_id: str) -> tuple[str | Non
     if not video_id:
         return None, None
     cache_file = youtube_title_cache_file(workspace)
-    if not cache_file.is_file():
-        return None, None
     with _YOUTUBE_CACHE_LOCK:
         try:
-            current = read_json(cache_file)
+            current = _read_youtube_cache_locked(cache_file)
             if isinstance(current, dict):
                 entry = current.get(video_id)
                 if isinstance(entry, dict):
@@ -238,16 +255,10 @@ def build_job_metadata_fields(job_dir: Path, state: dict[str, Any]) -> dict[str,
     content_summary = sanitize_notes(state.get("content_summary"))
 
     if (not content_summary or not keywords) and (job_dir / "artifacts").is_dir():
-        index_doc = load_or_refresh_search_index(
-            job_dir,
-            video_name=video_name,
-            state=state,
-            write_disk=False,
-        )
+        heuristic_summary, heuristic_kw = load_job_heuristic_summary(job_dir)
         if not content_summary:
-            content_summary = sanitize_notes(index_doc.get("heuristic_summary"))
+            content_summary = sanitize_notes(heuristic_summary)
         if not keywords:
-            heuristic_kw = index_doc.get("heuristic_keywords") or []
             keywords = [str(k).strip() for k in heuristic_kw if str(k).strip()]
 
     return {

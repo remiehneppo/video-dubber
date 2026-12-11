@@ -1,9 +1,19 @@
 from __future__ import annotations
 
+from array import array
 import math
+import sys
 import wave
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
+
+from dubber.audio.pcm import decode_pcm16_le, pcm_rms
+
+try:
+    import numpy as _np  # type: ignore[import-not-found]
+except ModuleNotFoundError:
+    _np = None
 
 
 @dataclass(frozen=True)
@@ -34,7 +44,7 @@ def analyze_tts_wav(
 ) -> TTSQualityReport:
     samples, sample_rate, channels, frame_count = _read_pcm16_samples(audio_path)
     duration_ms = int(frame_count * 1000 / sample_rate) if sample_rate else 0
-    if not samples:
+    if len(samples) == 0:
         return TTSQualityReport(
             ok=False,
             duration_ms=duration_ms,
@@ -47,21 +57,43 @@ def analyze_tts_wav(
             warnings=["tts_audio_near_silent"],
         )
 
-    peak = max(abs(sample) for sample in samples)
-    rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples))
-    clipped_samples = sum(1 for sample in samples if abs(sample) >= clipping_peak_threshold)
-    clipped_sample_ratio = clipped_samples / len(samples)
+    if _np is not None and isinstance(samples, _np.ndarray):
+        abs_samples = _np.abs(samples.astype(_np.int32))
+        peak = int(abs_samples.max())
+        clipped_samples = int(_np.count_nonzero(abs_samples >= clipping_peak_threshold))
+        del abs_samples
+        clipped_sample_ratio = clipped_samples / len(samples)
+        rms = pcm_rms(samples)
+    else:
+        peak = max(abs(sample) for sample in samples)
+        rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples))
+        clipped_samples = sum(1 for sample in samples if abs(sample) >= clipping_peak_threshold)
+        clipped_sample_ratio = clipped_samples / len(samples)
+
+    window_data = (
+        _window_levels(
+            samples,
+            sample_rate=sample_rate,
+            channels=channels,
+            silence_threshold=silence_rms_threshold,
+            overall_rms=rms,
+        )
+        if sample_rate > 0 and channels > 0
+        else ([], 0, silence_rms_threshold)
+    )
     internal_silence_ms = _max_internal_silence_ms(
         samples,
         sample_rate=sample_rate,
         channels=channels,
         silence_threshold=silence_rms_threshold,
+        window_data=window_data,
     )
     leading_silence_ms, trailing_silence_ms = _edge_silence_ms(
         samples,
         sample_rate=sample_rate,
         channels=channels,
         silence_threshold=silence_rms_threshold,
+        window_data=window_data,
     )
 
     warnings: list[str] = []
@@ -96,7 +128,7 @@ def trim_edge_silence(
     retained_edge_silence_ms: int = 200,
 ) -> bool:
     samples, sample_rate, channels, frame_count = _read_pcm16_samples(audio_path)
-    if not samples or sample_rate <= 0 or channels <= 0:
+    if len(samples) == 0 or sample_rate <= 0 or channels <= 0:
         return False
     leading_ms, trailing_ms = _edge_silence_ms(
         samples,
@@ -112,7 +144,7 @@ def trim_edge_silence(
     start_frame = min(trim_start_frames, frame_count)
     end_frame = max(start_frame, frame_count - trim_end_frames)
     trimmed = samples[start_frame * channels:end_frame * channels]
-    if not trimmed:
+    if len(trimmed) == 0:
         return False
     _write_pcm16_samples(audio_path, trimmed, sample_rate=sample_rate, channels=channels)
     return True
@@ -141,7 +173,7 @@ def compact_excessive_internal_silence(
         return False
 
     retained_frames = max(0, int(sample_rate * retained_silence_ms / 1000))
-    compacted: list[int] = []
+    chunks: list[Any] = []
     cursor_frame = 0
     for start_frame, end_frame in excessive_runs:
         run_frames = end_frame - start_frame
@@ -150,15 +182,16 @@ def compact_excessive_internal_silence(
         keep_after = keep_frames - keep_before
         cut_start = start_frame + keep_before
         cut_end = end_frame - keep_after
-        compacted.extend(samples[cursor_frame * channels:cut_start * channels])
+        chunks.append(samples[cursor_frame * channels:cut_start * channels])
         cursor_frame = cut_end
-    compacted.extend(samples[cursor_frame * channels:])
+    chunks.append(samples[cursor_frame * channels:])
 
+    compacted = _concat_samples(samples, chunks)
     _write_pcm16_samples(audio_path, compacted, sample_rate=sample_rate, channels=channels)
     return True
 
 
-def _read_pcm16_samples(audio_path: Path) -> tuple[list[int], int, int, int]:
+def _read_pcm16_samples(audio_path: Path) -> tuple[Any, int, int, int]:
     with wave.open(str(audio_path), "rb") as wav:
         channels = wav.getnchannels()
         sample_width = wav.getsampwidth()
@@ -167,34 +200,74 @@ def _read_pcm16_samples(audio_path: Path) -> tuple[list[int], int, int, int]:
         frames = wav.readframes(frame_count)
     if sample_width != 2:
         raise ValueError(f"TTS quality gate only supports 16-bit PCM WAV: {audio_path}")
-    samples = [
-        int.from_bytes(frames[index:index + 2], "little", signed=True)
-        for index in range(0, len(frames), 2)
-    ]
+    samples = decode_pcm16_le(frames)
     return samples, sample_rate, channels, frame_count
 
 
-def _write_pcm16_samples(audio_path: Path, samples: list[int], *, sample_rate: int, channels: int) -> None:
+def _write_pcm16_samples(audio_path: Path, samples: Any, *, sample_rate: int, channels: int) -> None:
+    if _np is not None and isinstance(samples, _np.ndarray):
+        payload = _np.ascontiguousarray(samples, dtype="<i2").tobytes()
+    elif isinstance(samples, array):
+        if sys.byteorder == "big":
+            out = array("h", samples)
+            out.byteswap()
+            payload = out.tobytes()
+        else:
+            payload = samples.tobytes()
+    else:
+        payload = b"".join(int(sample).to_bytes(2, "little", signed=True) for sample in samples)
     with wave.open(str(audio_path), "wb") as wav:
         wav.setnchannels(channels)
         wav.setsampwidth(2)
         wav.setframerate(sample_rate)
-        wav.writeframes(b"".join(sample.to_bytes(2, "little", signed=True) for sample in samples))
+        wav.writeframes(payload)
+
+
+def _concat_samples(template: Any, chunks: list[Any]) -> Any:
+    if _np is not None and isinstance(template, _np.ndarray):
+        non_empty = [chunk for chunk in chunks if len(chunk) > 0]
+        return _np.concatenate(non_empty) if non_empty else _np.empty(0, dtype="<i2")
+    compacted = array("h")
+    for chunk in chunks:
+        compacted.extend(chunk)
+    return compacted
 
 
 def _window_levels(
-    samples: list[int],
+    samples: Any,
     *,
     sample_rate: int,
     channels: int,
     silence_threshold: int,
     window_ms: int = 20,
+    overall_rms: float | None = None,
 ) -> tuple[list[float], int, int]:
     total_frames = len(samples) // channels
     window_frames = max(1, int(sample_rate * window_ms / 1000))
-    overall_rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples)) if samples else 0.0
+    if _np is not None and isinstance(samples, _np.ndarray):
+        if overall_rms is None:
+            overall_rms = pcm_rms(samples)
+        adaptive_threshold = max(silence_threshold, min(1000, int(overall_rms * 0.25)))
+        if total_frames == 0:
+            return [], window_frames, adaptive_threshold
+        samples_per_window = window_frames * channels
+        usable_samples = total_frames * channels
+        full_windows = total_frames // window_frames
+        levels: list[float] = []
+        if full_windows > 0:
+            blocks = samples[:full_windows * samples_per_window].reshape(full_windows, samples_per_window).astype(_np.float64)
+            _np.square(blocks, out=blocks)
+            levels = _np.sqrt(_np.mean(blocks, axis=1)).tolist()
+            del blocks
+        rem_start = full_windows * samples_per_window
+        if rem_start < usable_samples:
+            levels.append(pcm_rms(samples[rem_start:usable_samples]))
+        return levels, window_frames, adaptive_threshold
+
+    if overall_rms is None:
+        overall_rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples)) if len(samples) else 0.0
     adaptive_threshold = max(silence_threshold, min(1000, int(overall_rms * 0.25)))
-    levels: list[float] = []
+    levels = []
     for start_frame in range(0, total_frames, window_frames):
         end_frame = min(total_frames, start_frame + window_frames)
         window_samples = samples[start_frame * channels:end_frame * channels]
@@ -204,15 +277,16 @@ def _window_levels(
 
 
 def _edge_silence_ms(
-    samples: list[int],
+    samples: Any,
     *,
     sample_rate: int,
     channels: int,
     silence_threshold: int,
+    window_data: tuple[list[float], int, int] | None = None,
 ) -> tuple[int, int]:
     if sample_rate <= 0 or channels <= 0:
         return 0, 0
-    window_levels, _, adaptive_threshold = _window_levels(
+    window_levels, _, adaptive_threshold = window_data or _window_levels(
         samples,
         sample_rate=sample_rate,
         channels=channels,
@@ -232,17 +306,19 @@ def _edge_silence_ms(
 
 
 def _max_internal_silence_ms(
-    samples: list[int],
+    samples: Any,
     *,
     sample_rate: int,
     channels: int,
     silence_threshold: int,
+    window_data: tuple[list[float], int, int] | None = None,
 ) -> int:
     silence_runs = _internal_silence_runs(
         samples,
         sample_rate=sample_rate,
         channels=channels,
         silence_threshold=silence_threshold,
+        window_data=window_data,
     )
     if not silence_runs:
         return 0
@@ -250,18 +326,19 @@ def _max_internal_silence_ms(
 
 
 def _internal_silence_runs(
-    samples: list[int],
+    samples: Any,
     *,
     sample_rate: int,
     channels: int,
     silence_threshold: int,
     window_ms: int = 20,
+    window_data: tuple[list[float], int, int] | None = None,
 ) -> list[tuple[int, int]]:
     if sample_rate <= 0 or channels <= 0:
         return []
 
     total_frames = len(samples) // channels
-    window_levels, window_frames, adaptive_threshold = _window_levels(
+    window_levels, window_frames, adaptive_threshold = window_data or _window_levels(
         samples,
         sample_rate=sample_rate,
         channels=channels,
@@ -296,7 +373,7 @@ def compact_internal_pauses_to_fit(
 ) -> bool:
     """Gently compact internal micro-pauses (>min_pause_ms down toward keep_pause_ms) to fit target_duration_ms."""
     samples, sample_rate, channels, frame_count = _read_pcm16_samples(audio_path)
-    if not samples or sample_rate <= 0 or channels <= 0:
+    if len(samples) == 0 or sample_rate <= 0 or channels <= 0:
         return False
     current_duration_ms = int(frame_count * 1000 / sample_rate)
     excess_ms = current_duration_ms - int(target_duration_ms)
@@ -319,7 +396,7 @@ def compact_internal_pauses_to_fit(
     needed_frames = max(1, int(sample_rate * excess_ms / 1000))
     trim_fraction = min(1.0, needed_frames / max(1, total_removable_frames))
 
-    compacted: list[int] = []
+    chunks: list[Any] = []
     cursor_frame = 0
     changed = False
     for start_frame, end_frame in eligible:
@@ -328,12 +405,13 @@ def compact_internal_pauses_to_fit(
         if remove_frames <= 0:
             continue
         retained_frames = max(keep_pause_frames, (end_frame - start_frame) - remove_frames)
-        compacted.extend(samples[cursor_frame * channels:(start_frame + retained_frames) * channels])
+        chunks.append(samples[cursor_frame * channels:(start_frame + retained_frames) * channels])
         cursor_frame = end_frame
         changed = True
 
     if not changed:
         return False
-    compacted.extend(samples[cursor_frame * channels:])
+    chunks.append(samples[cursor_frame * channels:])
+    compacted = _concat_samples(samples, chunks)
     _write_pcm16_samples(audio_path, compacted, sample_rate=sample_rate, channels=channels)
     return True

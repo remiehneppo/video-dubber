@@ -1,8 +1,11 @@
 /* The editor uses the same job workspace and review lifecycle as the monitor. */
 const Studio = (() => {
+  const MAX_SESSIONS = 16;
+  const MAX_PEAKS_CACHE = 8;
   const sessions = new Map();
   const peaksCache = new Map();
   let current = null;
+  let lastRenderSignature = null;
   const el = (id) => document.getElementById(id);
   const url = (jobId, suffix) => `/api/jobs/${encodeURIComponent(jobId)}/${suffix}`;
   const text = escapeHtml;
@@ -13,8 +16,26 @@ const Studio = (() => {
   }
 
   function session(jobId) {
-    if (!sessions.has(jobId)) sessions.set(jobId, { drafts: new Map(), selected: new Set(), active: null, search: "", filter: "all", zoom: 1 });
-    return sessions.get(jobId);
+    if (sessions.has(jobId)) {
+      const existing = sessions.get(jobId);
+      sessions.delete(jobId);
+      sessions.set(jobId, existing);
+      return existing;
+    }
+    while (sessions.size >= MAX_SESSIONS) {
+      let evictKey = null;
+      for (const [key, entry] of sessions) {
+        if (entry.drafts.size === 0) {
+          evictKey = key;
+          break;
+        }
+      }
+      if (evictKey === null) evictKey = sessions.keys().next().value;
+      sessions.delete(evictKey);
+    }
+    const created = { drafts: new Map(), selected: new Set(), active: null, search: "", filter: "all", zoom: 1 };
+    sessions.set(jobId, created);
+    return created;
   }
 
   function isNoop(cue, d) {
@@ -87,19 +108,65 @@ const Studio = (() => {
     el("studio-state").textContent = current.running ? "Đang xử lý; bản video hoàn tất trước đó vẫn xem được." : payload.editable ? `${payload.cues.length} câu · ${payload.stale_count} câu cần tạo lại giọng` : "Nội dung có thể xem trước. Hoàn tất các bước duyệt và pipeline để chỉnh bản lồng tiếng.";
     el("studio-save").disabled = !payload.editable || state.busy;
     el("studio-regenerate").disabled = !payload.editable || state.busy || payload.tts_review_pending || (payload.workflow?.enabled && payload.workflow.phase !== "audio");
-    renderCues();
-    if (!polling || !dirty()) renderActive();
-    else { renderTimingWarning(); renderEditAvailability(); }
-    drawTimeline();
-    loadPeaks(job.job_id);
-    if (el("studio-downloads")) el("studio-downloads").innerHTML = Object.entries(payload.downloads || {}).filter(([,available]) => available).map(([kind]) => `<a class="button" href="${url(job.job_id, `download/${kind}`)}" download>${kind === "subtitles" ? "Tải phụ đề ASS" : "Tải audio WAV"}</a>`).join(" ");
+    const cueSig = payload.cues.map(c => `${c.cue_id}:${c.start_ms}:${c.end_ms}:${c.stale}:${c.editable}:${c.needs_review}:${c.overflow_ms}:${c.fit_warning}:${c.has_audio}:${c.display_text}:${c.spoken_text}`).join("|");
+    const downloadsSig = JSON.stringify(payload.downloads || {});
+    const renderSignature = JSON.stringify([
+      job.job_id, payload.revision, payload.editable, payload.tts_review_pending,
+      payload.stale_count, payload.output_revision, current.running,
+      s.active, s.filter, s.search, s.zoom, downloadsSig, cueSig,
+    ]);
+    const unchangedPoll = polling && lastRenderSignature === renderSignature && Boolean(el("studio-cues")?.children.length);
+    lastRenderSignature = renderSignature;
+    if (!unchangedPoll) {
+      renderCues();
+      if (!polling || !dirty()) renderActive();
+      else { renderTimingWarning(); renderEditAvailability(); }
+      drawTimeline();
+      if (el("studio-downloads")) el("studio-downloads").innerHTML = Object.entries(payload.downloads || {}).filter(([,available]) => available).map(([kind]) => `<a class="button" href="${url(job.job_id, `download/${kind}`)}" download>${kind === "subtitles" ? "Tải phụ đề ASS" : "Tải audio WAV"}</a>`).join(" ");
+    }
+    if (peaksCache.has(job.job_id)) {
+      const cached = peaksCache.get(job.job_id);
+      peaksCache.delete(job.job_id);
+      peaksCache.set(job.job_id, cached);
+    } else {
+      loadPeaks(job.job_id);
+    }
+  }
+
+  function unmount() {
+    const video = el("studio-video");
+    if (video) {
+      video.pause();
+      video.removeAttribute("src");
+      delete video.dataset.job;
+      delete video.dataset.stop;
+      video.load();
+    }
+    const audio = el("studio-audio");
+    if (audio) {
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+    }
+    current = null;
+    lastRenderSignature = null;
   }
 
   async function loadPeaks(jobId) {
-    if (peaksCache.has(jobId)) { drawWaveform(); return; }
+    if (peaksCache.has(jobId)) {
+      const cached = peaksCache.get(jobId);
+      peaksCache.delete(jobId);
+      peaksCache.set(jobId, cached);
+      drawWaveform();
+      return;
+    }
     try {
       const res = await api(url(jobId, "editor/peaks"));
       if (Array.isArray(res?.peaks)) {
+        peaksCache.delete(jobId);
+        while (peaksCache.size >= MAX_PEAKS_CACHE) {
+          peaksCache.delete(peaksCache.keys().next().value);
+        }
         peaksCache.set(jobId, res.peaks);
         drawWaveform();
       }
@@ -265,7 +332,6 @@ const Studio = (() => {
     el("studio-zoom-out").disabled = s.zoom === 1;
     el("studio-zoom-in").disabled = s.zoom === 128;
     el("studio-zoom-fit").disabled = s.zoom === 1;
-    drawWaveform();
     const existingCanvas = timeline.querySelector("#studio-waveform-canvas");
     timeline.innerHTML = current.cues.map((c, i) => {
       const isOverflow = Boolean(c.needs_review || Number(c.overflow_ms) > 0);
@@ -365,30 +431,6 @@ const Studio = (() => {
         viewport.scrollLeft = next;
       }
     }, {passive: false});
-
-    window.addEventListener("keydown", event => {
-      if (!current || !el("studio-editor") || document.activeElement.tagName === "TEXTAREA" || document.activeElement.tagName === "INPUT") return;
-      if (event.altKey && event.key === "ArrowDown") {
-        event.preventDefault();
-        const s = session(jobId);
-        const idx = current.cues.findIndex(c => c.cue_id === s.active);
-        if (idx >= 0 && idx + 1 < current.cues.length) choose(current.cues[idx + 1].cue_id);
-      } else if (event.altKey && event.key === "ArrowUp") {
-        event.preventDefault();
-        const s = session(jobId);
-        const idx = current.cues.findIndex(c => c.cue_id === s.active);
-        if (idx > 0) choose(current.cues[idx - 1].cue_id);
-      } else if (event.altKey && event.key === "[") {
-        event.preventDefault();
-        shiftTiming(-50);
-      } else if (event.altKey && event.key === "]") {
-        event.preventDefault();
-        shiftTiming(50);
-      } else if (event.ctrlKey && (event.key === " " || event.code === "Space")) {
-        event.preventDefault();
-        el("studio-listen-sync")?.click();
-      }
-    });
 
     el("studio-timeline").addEventListener("mousedown", event => {
       const handle = event.target.closest("[data-handle]");
@@ -645,10 +687,35 @@ const Studio = (() => {
     }
   }
 
+  window.addEventListener("keydown", event => {
+    if (!current || !el("studio-editor") || document.activeElement.tagName === "TEXTAREA" || document.activeElement.tagName === "INPUT") return;
+    const jobId = current.job_id;
+    if (event.altKey && event.key === "ArrowDown") {
+      event.preventDefault();
+      const s = session(jobId);
+      const idx = current.cues.findIndex(c => c.cue_id === s.active);
+      if (idx >= 0 && idx + 1 < current.cues.length) choose(current.cues[idx + 1].cue_id);
+    } else if (event.altKey && event.key === "ArrowUp") {
+      event.preventDefault();
+      const s = session(jobId);
+      const idx = current.cues.findIndex(c => c.cue_id === s.active);
+      if (idx > 0) choose(current.cues[idx - 1].cue_id);
+    } else if (event.altKey && event.key === "[") {
+      event.preventDefault();
+      shiftTiming(-50);
+    } else if (event.altKey && event.key === "]") {
+      event.preventDefault();
+      shiftTiming(50);
+    } else if (event.ctrlKey && (event.key === " " || event.code === "Space")) {
+      event.preventDefault();
+      el("studio-listen-sync")?.click();
+    }
+  });
+
   document.addEventListener("play", event => {
     if (!(event.target instanceof HTMLMediaElement)) return;
     document.querySelectorAll("audio,video").forEach(player => { if (player !== event.target && player.id !== "studio-video" && player.id !== "studio-audio") player.pause(); });
   }, true);
 
-  return { mount, dirty, save: saveDrafts };
+  return { mount, unmount, dirty, save: saveDrafts };
 })();

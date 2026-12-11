@@ -12,6 +12,7 @@ from dubber.core.config import load_config, load_config_mapping
 from dubber.core.concurrency import ProviderConcurrency, role_concurrency_limits
 from dubber.core.enums import JobStatus, StageName, StageStatus
 from dubber.core.io import read_json, write_json_atomic
+from dubber.core.memory import reclaim_memory
 from dubber.core.paths import WorkspacePaths
 from dubber.core.models import utc_now_iso
 from dubber.core.job_metadata import JobMetadata, generate_job_id
@@ -382,6 +383,10 @@ class JobManager:
                     return self._summary(ctx, JobStatus.RUNNING)
             if workflow.wait_for_review(ctx, "script"):
                 return self._summary(ctx, JobStatus.WAITING_REVIEW)
+            if self._owns_provider_bundle and self.provider_bundle is not None:
+                release_fn = getattr(self.provider_bundle, "release_resources_not_used_by", None)
+                if callable(release_fn):
+                    release_fn({"tts_rephrase", "tts_semantic_gate"})
             if start_index <= stages.index(StageName.TTS):
                 ctx.check_pause()
                 tts_audio = run_tts(
@@ -429,6 +434,7 @@ class JobManager:
             raise
         finally:
             self._close_owned_provider_bundle()
+            reclaim_memory()
         ctx.store.mark_job(JobStatus.COMPLETED)
         ctx.store.save()
         ctx.manifest.save()
@@ -684,6 +690,7 @@ class JobManager:
             return RunSummary(job_id=job_id, status=JobStatus.COMPLETED.value, output_video=paths.to_relative(output_video), workspace=str(paths.root))
         finally:
             self._close_owned_provider_bundle()
+            reclaim_memory()
 
     def _validate_input(self, input_path: Path, allowed_extensions: list[str], max_file_size_mb: int) -> None:
         if not input_path.exists():

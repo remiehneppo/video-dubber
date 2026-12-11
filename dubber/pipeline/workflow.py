@@ -101,3 +101,51 @@ def published_file(root: Path, kind: str) -> Path | None:
     if not path.resolve().is_relative_to(root.resolve()) or any(p.is_symlink() for p in [path, *path.parents] if p != root.parent):
         raise ValueError("Unsafe published artifact path")
     return path if path.is_file() else None
+
+
+def editor_snapshot(
+    root: Path,
+    *,
+    config: dict | None = None,
+    cues: list[dict] | None = None,
+    overrides_raw: dict | None = None,
+    tts_manifest: dict | None = None,
+) -> dict:
+    if config is None:
+        cfg_path = root / "config.resolved.json"
+        config = read_json(cfg_path) if cfg_path.exists() else {}
+    wf_enabled = bool(config.get("review_workflow", False))
+    wf_state = payload(root, "workflow.v1.json") if wf_enabled else {}
+    raw_phase = wf_state.get("phase") if wf_enabled else None
+    wf_phase = raw_phase if raw_phase in {"source", "script", "audio"} else None
+    pub_data = published(root)
+
+    if cues is None:
+        cues_doc = payload(root, "dubbing_cues.v3.json") or payload(root, "dubbing_cues.v2.json")
+        cues = cues_doc.get("cues", [])
+    if overrides_raw is None:
+        overrides_raw = payload(root, "tts_interactive_overrides.v1.json")
+    script_rev = digest([cues, overrides_raw])
+
+    need_audio_rev = bool(pub_data) or wf_phase == "audio"
+    manifest = tts_manifest if tts_manifest is not None else (payload(root, "tts_manifest.v2.json") if need_audio_rev else {})
+    audio_rev = digest([script_rev, manifest]) if need_audio_rev else None
+
+    if wf_phase == "source":
+        phase_rev = source_revision(root)
+    elif wf_phase == "script":
+        phase_rev = script_rev
+    elif wf_phase == "audio":
+        phase_rev = audio_rev
+    else:
+        phase_rev = None
+
+    return {
+        "enabled": wf_enabled,
+        "phase": wf_phase,
+        "script_revision": script_rev,
+        "audio_revision": audio_rev,
+        "revision": phase_rev,
+        "published": pub_data,
+        "output_stale": bool(pub_data) and pub_data.get("content_revision") != audio_rev,
+    }

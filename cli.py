@@ -374,9 +374,8 @@ def cmd_batch_validate(args: argparse.Namespace) -> int:
 
 def cmd_web(args: argparse.Namespace) -> int:
     try:
-        import threading
         import uvicorn
-        from web.app import create_app, hydrate_workspace_youtube_titles
+        from web.app import create_app
     except ModuleNotFoundError:
         print("web failed: uvicorn is not installed")
         return 1
@@ -390,7 +389,6 @@ def cmd_web(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"web failed: {exc}")
         return 1
-    threading.Thread(target=hydrate_workspace_youtube_titles, args=(workspace,), daemon=True).start()
     uvicorn.run(app, host=args.host, port=args.port)
     return 0
 

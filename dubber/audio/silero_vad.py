@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
+from dubber.core.memory import reclaim_memory
+
 
 SAMPLE_RATE = 16_000
 WINDOW_SAMPLES = 512
@@ -39,8 +41,22 @@ def detect_silero_segments(wav_path: Path, config) -> list[SileroVadSegment]:
         raise SileroVadUnavailable("silero_vad_unavailable: install video-dubber[silero] to use vad.mode=silero_vad") from exc
 
     samples, duration_ms = _read_mono_16k_float32(wav_path, np)
-    session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
-    probabilities = _run_model(session, samples, np)
+    sess_options = ort.SessionOptions()
+    sess_options.intra_op_num_threads = 1
+    sess_options.inter_op_num_threads = 1
+    sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    sess_options.enable_cpu_mem_arena = False
+    sess_options.enable_mem_pattern = False
+    session = ort.InferenceSession(
+        str(model_path),
+        sess_options=sess_options,
+        providers=["CPUExecutionProvider"],
+    )
+    try:
+        probabilities = _run_model(session, samples, np)
+    finally:
+        del session
+        reclaim_memory()
     intervals = _probabilities_to_intervals(
         probabilities,
         threshold=float(config.silero_threshold),
@@ -278,7 +294,14 @@ def _safe_dim(dim: object) -> int:
 
 
 def _run_model(session, samples, np) -> list[float]:
-    input_names = [item.name for item in session.get_inputs()]
+    session_inputs = session.get_inputs()
+    input_names = [item.name for item in session_inputs]
+    state_shapes = {
+        item.name: [_safe_dim(dim) for dim in item.shape]
+        for item in session_inputs
+        if item.name in {"state", "h", "c"}
+    }
+    sr_tensor = np.array(SAMPLE_RATE, dtype=np.int64)
     probabilities: list[float] = []
     state = None
     context = np.zeros((1, 64), dtype=np.float32)
@@ -291,15 +314,32 @@ def _run_model(session, samples, np) -> list[float]:
         complete_count = len(sample_chunk) - len(sample_chunk) % WINDOW_SAMPLES
         for start in range(0, complete_count, WINDOW_SAMPLES):
             chunk = sample_chunk[start:start + WINDOW_SAMPLES]
-            state, context = _run_model_window(session, input_names, chunk, state, context, probabilities, np)
+            state, context = _run_model_window(
+                session, input_names, chunk, state, context, probabilities, np,
+                sr_tensor=sr_tensor, state_shapes=state_shapes,
+            )
         pending = sample_chunk[complete_count:].copy()
     if len(pending):
         chunk = np.pad(pending, (0, WINDOW_SAMPLES - len(pending)))
-        _run_model_window(session, input_names, chunk, state, context, probabilities, np)
+        _run_model_window(
+            session, input_names, chunk, state, context, probabilities, np,
+            sr_tensor=sr_tensor, state_shapes=state_shapes,
+        )
     return probabilities
 
 
-def _run_model_window(session, input_names, chunk, state, context, probabilities, np):
+def _run_model_window(
+    session,
+    input_names,
+    chunk,
+    state,
+    context,
+    probabilities,
+    np,
+    *,
+    sr_tensor,
+    state_shapes,
+):
     chunk = chunk.reshape(1, -1)
     model_input = np.concatenate([context, chunk], axis=1)
     inputs = {}
@@ -307,13 +347,9 @@ def _run_model_window(session, input_names, chunk, state, context, probabilities
         if name in {"input", "x"}:
             inputs[name] = model_input
         elif name == "sr":
-            inputs[name] = np.array(SAMPLE_RATE, dtype=np.int64)
+            inputs[name] = sr_tensor
         elif name in {"state", "h", "c"}:
-            if state is None:
-                shape = session.get_inputs()[input_names.index(name)].shape
-                inputs[name] = np.zeros([_safe_dim(dim) for dim in shape], dtype=np.float32)
-            else:
-                inputs[name] = state
+            inputs[name] = np.zeros(state_shapes[name], dtype=np.float32) if state is None else state
     outputs = session.run(None, inputs)
     probabilities.append(float(np.asarray(outputs[0]).reshape(-1)[0]))
     context = model_input[:, -64:]

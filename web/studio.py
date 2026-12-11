@@ -6,6 +6,7 @@ import re
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
+import wave
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -125,13 +126,24 @@ def _editor(paths: WorkspacePaths) -> dict:
         for cue in review.get("cues", [])
         if isinstance(cue, dict) and cue.get("cue_id") is not None
     } if review_pending else {}
+    overrides_raw = workflow.payload(paths.root, OVERRIDES_FILENAME)
+    overrides = load_tts_interactive_overrides(paths, expected_cue_set_checksum=cue_set_checksum(cues))
+    tts_manifest = workflow.payload(paths.root, "tts_manifest.v2.json")
+    rows = {str(row.get("cue_id") or row.get("segment_id")): row for row in tts_manifest.get("segments", [])}
+    config = read_json(paths.root / "config.resolved.json") if (paths.root / "config.resolved.json").exists() else {}
+    wf = workflow.editor_snapshot(
+        paths.root,
+        config=config,
+        cues=cues,
+        overrides_raw=overrides_raw,
+        tts_manifest=tts_manifest,
+    )
+    wf_phase = wf["phase"]
+    pub_data = wf["published"]
     editable = (state.get("status") == "completed"
-                or (state.get("status") == "waiting_review" and workflow.phase(paths.root) in {"script", "audio"}
+                or (state.get("status") == "waiting_review" and wf_phase in {"script", "audio"}
                     and state.get("stages", {}).get("tts", {}).get("status") != "waiting_review")
                 or (review_pending and any(str(cue["cue_id"]) not in review_ids for cue in cues)))
-    overrides = load_tts_interactive_overrides(paths, expected_cue_set_checksum=cue_set_checksum(cues))
-    rows = {str(row.get("cue_id") or row.get("segment_id")): row for row in workflow.payload(paths.root, "tts_manifest.v2.json").get("segments", [])}
-    config = read_json(paths.root / "config.resolved.json") if (paths.root / "config.resolved.json").exists() else {}
     settings = config.get("config_snapshot", {}).get("tts_service", {})
     cap = float(settings.get("max_speedup_ratio", 1.2))
     samples = [(len(str(row.get("final_text", "")).split()), float(row.get("tts_duration_ms") or 0)) for row in rows.values()]
@@ -195,16 +207,18 @@ def _editor(paths: WorkspacePaths) -> dict:
             "max_syllables": int(budget["max_syllables"]),
             "speech_rate_sps": round(spoken_syllables / max(0.2, effective_dur / 1000.0), 2),
         })
+    script_rev = wf["script_revision"]
+    pub_files = pub_data.get("files", {}) if isinstance(pub_data, dict) else {}
     return {
-        "job_id": state["job_id"], "revision": workflow.digest([cues, workflow.payload(paths.root, OVERRIDES_FILENAME)]), "cues": result,
+        "job_id": state["job_id"], "revision": script_rev, "cues": result,
         "editable": editable, "tts_review_pending": review_pending,
-        "workflow": {"enabled": workflow.enabled(paths.root), "phase": workflow.phase(paths.root),
-                     "revision": workflow.revision(paths.root, workflow.phase(paths.root)) if workflow.phase(paths.root) else None,
-                     "output_stale": bool(workflow.published(paths.root)) and workflow.published(paths.root).get("content_revision") != workflow.audio_revision(paths.root)},
+        "workflow": {"enabled": wf["enabled"], "phase": wf_phase,
+                     "revision": wf["revision"],
+                     "output_stale": wf["output_stale"]},
         "stale_count": sum(cue["stale"] for cue in result),
-        "downloads": {"subtitles": bool(workflow.published_file(paths.root, "subtitles")) or paths.artifact_path("subtitles.ass").is_file(), "audio": bool(workflow.published_file(paths.root, "audio")) or (paths.audio_dir / "final_mix.wav").is_file()},
-        "output_revision": workflow.published(paths.root).get("revision") or str(max((path.stat().st_mtime_ns for path in paths.output_dir.glob("*_vi.mp4")), default=0)),
-        "provider_mode": read_json(paths.root / "config.resolved.json").get("provider_mode", "unknown") if (paths.root / "config.resolved.json").exists() else "unknown",
+        "downloads": {"subtitles": bool(pub_files.get("subtitles") and workflow.published_file(paths.root, "subtitles")) or paths.artifact_path("subtitles.ass").is_file(), "audio": bool(pub_files.get("audio") and workflow.published_file(paths.root, "audio")) or (paths.audio_dir / "final_mix.wav").is_file()},
+        "output_revision": pub_data.get("revision") or str(max((path.stat().st_mtime_ns for path in paths.output_dir.glob("*_vi.mp4")), default=0)),
+        "provider_mode": config.get("provider_mode", "unknown"),
     }
 
 
@@ -217,7 +231,12 @@ def _write_lock(paths: WorkspacePaths):
         raise HTTPException(409, str(exc)) from exc
 
 
-def register_studio_routes(app: FastAPI, workspace: Path, resolve_job, manager_factory) -> None:
+def register_studio_routes(app: FastAPI, workspace: Path, resolve_job, manager_factory, *, schedule_job=None) -> None:
+    def _dispatch(tasks: BackgroundTasks, fn, *args, **kwargs) -> None:
+        if schedule_job is not None:
+            schedule_job(tasks, fn, *args, **kwargs)
+        else:
+            tasks.add_task(fn, *args, **kwargs)
     def paths_for(job_id: str) -> WorkspacePaths:
         job = resolve_job(workspace, job_id)
         candidate = workspace
@@ -321,7 +340,7 @@ def register_studio_routes(app: FastAPI, workspace: Path, resolve_job, manager_f
             store.mark_stage(StageName.TTS, StageStatus.PENDING)
             store.mark_job(JobStatus.RUNNING)
             store.save()
-            tasks.add_task(run_regeneration, paths, ids)
+            _dispatch(tasks, run_regeneration, paths, ids)
         return {"job_id": job_id, "status": "queued", "cue_ids": ids}
 
     def run_regeneration(paths: WorkspacePaths, ids: list[str]) -> None:
@@ -395,16 +414,27 @@ def register_studio_routes(app: FastAPI, workspace: Path, resolve_job, manager_f
                     if sampwidth == 2 and total_frames > 0 and sr > 0:
                         duration_ms = int(total_frames * 1000 / sr)
                         chunk_frames = max(1, total_frames // buckets)
+                        max_read_frames = 65_536
                         for _ in range(buckets):
-                            raw = wf.readframes(chunk_frames)
-                            if not raw:
-                                peaks.append(0.0)
-                                continue
-                            pcm = np.frombuffer(raw, dtype="<i2")
-                            if channels > 1:
-                                pcm = pcm.reshape(-1, channels).mean(axis=1)
-                            peak_val = float(np.max(np.abs(pcm))) / 32768.0
-                            peaks.append(round(min(1.0, peak_val), 3))
+                            remaining = chunk_frames
+                            bucket_peak = 0.0
+                            had_data = False
+                            while remaining > 0:
+                                raw = wf.readframes(min(max_read_frames, remaining))
+                                if not raw:
+                                    break
+                                read_count = len(raw) // (channels * sampwidth)
+                                if read_count <= 0:
+                                    break
+                                had_data = True
+                                remaining -= read_count
+                                pcm = np.frombuffer(raw, dtype="<i2")
+                                if channels > 1:
+                                    pcm = pcm.reshape(-1, channels).mean(axis=1)
+                                peak_val = float(np.max(np.abs(pcm))) / 32768.0
+                                if peak_val > bucket_peak:
+                                    bucket_peak = peak_val
+                            peaks.append(round(min(1.0, bucket_peak), 3) if had_data else 0.0)
             except Exception:
                 peaks = []
 
@@ -467,4 +497,4 @@ def register_studio_routes(app: FastAPI, workspace: Path, resolve_job, manager_f
             store.save()
 
     from web.workflow import register_workflow_routes
-    register_workflow_routes(app, paths_for, _write_lock, _editor, resume_workflow)
+    register_workflow_routes(app, paths_for, _write_lock, _editor, resume_workflow, schedule_task=_dispatch)

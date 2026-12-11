@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import logging
 import threading
 from dataclasses import dataclass
@@ -19,10 +20,32 @@ from dubber.core.job_metadata import (
 logger = logging.getLogger(__name__)
 
 INDEX_FILENAME = "search_index.v1.json"
-_MAX_CACHE_ENTRIES = 512
+_MAX_CACHE_ENTRIES = 64
+_MAX_CACHE_BYTES = 16 * 1024 * 1024
+_MAX_SUMMARY_CACHE_ENTRIES = 256
+
+
+@dataclass(slots=True)
+class _IndexCacheEntry:
+    fingerprint: dict[str, str]
+    video_name: str
+    doc: dict[str, Any]
+    est_bytes: int
+
+
+@dataclass(slots=True)
+class _SummaryCacheEntry:
+    fingerprint: dict[str, str]
+    summary: str | None
+    keywords: tuple[str, ...]
+
 
 _INDEX_CACHE_LOCK = threading.Lock()
-_INDEX_CACHE: dict[str, tuple[dict[str, str], str, dict[str, Any]]] = {}
+_INDEX_CACHE: OrderedDict[str, _IndexCacheEntry] = OrderedDict()
+_INDEX_CACHE_BYTES = 0
+
+_SUMMARY_CACHE_LOCK = threading.Lock()
+_SUMMARY_CACHE: OrderedDict[str, _SummaryCacheEntry] = OrderedDict()
 
 _INDEXED_SOURCE_FILES = (
     "job_state.json",
@@ -79,7 +102,7 @@ def _safe_read_text(path: Path) -> str | None:
         return None
 
 
-def _extract_glossary(job_dir: Path) -> list[dict[str, str]]:
+def _extract_glossary(job_dir: Path, *, max_terms: int | None = None) -> list[dict[str, str]]:
     for rel in ("artifacts/glossary.locked.json", "artifacts/glossary.draft.json"):
         payload = _safe_read_json(job_dir / rel)
         if not isinstance(payload, dict):
@@ -95,11 +118,13 @@ def _extract_glossary(job_dir: Path) -> list[dict[str, str]]:
             vietnamese = str(item.get("vietnamese") or "").strip()
             if original or vietnamese:
                 terms.append({"original": original, "vietnamese": vietnamese})
+                if max_terms is not None and len(terms) >= max_terms:
+                    break
         return terms
     return []
 
 
-def _extract_transcript_segments(job_dir: Path) -> list[dict[str, Any]]:
+def _extract_transcript_segments(job_dir: Path, *, max_items: int | None = None) -> list[dict[str, Any]]:
     transcript = _safe_read_json(job_dir / "artifacts" / "transcript.v1.json")
     if not isinstance(transcript, dict):
         return []
@@ -119,10 +144,12 @@ def _extract_transcript_segments(job_dir: Path) -> list[dict[str, Any]]:
             "source_text": text,
             "vi_text": "",
         })
+        if max_items is not None and len(cues) >= max_items:
+            break
     return cues
 
 
-def _extract_cues(job_dir: Path) -> list[dict[str, Any]]:
+def _extract_cues(job_dir: Path, *, max_cues: int | None = None) -> list[dict[str, Any]]:
     cues: list[dict[str, Any]] = []
     for rel in (
         "artifacts/dubbing_cues.v3.json",
@@ -140,6 +167,7 @@ def _extract_cues(job_dir: Path) -> list[dict[str, Any]]:
             items = payload.get("segments")
         if not isinstance(items, list):
             continue
+        vi_count = 0
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -163,14 +191,19 @@ def _extract_cues(job_dir: Path) -> list[dict[str, Any]]:
                 "source_text": source_text,
                 "vi_text": vi_text,
             })
+            if vi_text:
+                vi_count += 1
+            if max_cues is not None and vi_count >= max_cues:
+                break
         if cues:
             break
 
-    transcript_cues = _extract_transcript_segments(job_dir)
     if not cues:
-        return transcript_cues
-    if transcript_cues and not any(cue.get("source_text") for cue in cues):
-        cues.extend(transcript_cues)
+        return _extract_transcript_segments(job_dir, max_items=max_cues)
+    if max_cues is None and not any(cue.get("source_text") for cue in cues):
+        transcript_cues = _extract_transcript_segments(job_dir)
+        if transcript_cues:
+            cues.extend(transcript_cues)
     return cues
 
 
@@ -266,6 +299,63 @@ def build_job_search_index(
     }
 
 
+def clear_search_caches() -> None:
+    """Clear all in-memory search index and summary caches."""
+    global _INDEX_CACHE_BYTES
+    with _INDEX_CACHE_LOCK:
+        _INDEX_CACHE.clear()
+        _INDEX_CACHE_BYTES = 0
+    with _SUMMARY_CACHE_LOCK:
+        _SUMMARY_CACHE.clear()
+
+
+def _put_summary_cache(key: str, fp: dict[str, str], summary: str | None, keywords: tuple[str, ...]) -> None:
+    if key in _SUMMARY_CACHE:
+        _SUMMARY_CACHE.move_to_end(key)
+    else:
+        while len(_SUMMARY_CACHE) >= _MAX_SUMMARY_CACHE_ENTRIES:
+            _SUMMARY_CACHE.popitem(last=False)
+    _SUMMARY_CACHE[key] = _SummaryCacheEntry(fingerprint=fp, summary=summary, keywords=keywords)
+
+
+def load_job_heuristic_summary(job_dir: Path) -> tuple[str | None, list[str]]:
+    """Return lightweight (heuristic_summary, heuristic_keywords) without pinning full cue docs in RAM."""
+    fp = _source_fingerprint(job_dir)
+    cache_key = str(job_dir.resolve())
+
+    with _SUMMARY_CACHE_LOCK:
+        cached = _SUMMARY_CACHE.get(cache_key)
+        if cached is not None and cached.fingerprint == fp:
+            _SUMMARY_CACHE.move_to_end(cache_key)
+            return cached.summary, list(cached.keywords)
+
+    index_path = job_dir / "artifacts" / INDEX_FILENAME
+    disk_doc = _safe_read_json(index_path)
+    if (
+        isinstance(disk_doc, dict)
+        and disk_doc.get("schema_version") == "1.0"
+        and disk_doc.get("fingerprint") == fp
+    ):
+        summary = sanitize_notes(disk_doc.get("heuristic_summary"))
+        raw_kw = disk_doc.get("heuristic_keywords") or []
+        keywords = tuple(str(k).strip() for k in raw_kw if str(k).strip())
+        with _SUMMARY_CACHE_LOCK:
+            _put_summary_cache(cache_key, fp, summary, keywords)
+        return summary, list(keywords)
+
+    resolved = _safe_read_json(job_dir / "config.resolved.json")
+    domain = str(resolved.get("domain") or "").strip() if isinstance(resolved, dict) else ""
+    glossary = _extract_glossary(job_dir, max_terms=6)
+    heuristic_keywords = tuple(_build_heuristic_keywords(glossary, domain))
+
+    cues = _extract_cues(job_dir, max_cues=3)
+    summary = _build_heuristic_summary(cues)
+
+    with _SUMMARY_CACHE_LOCK:
+        _put_summary_cache(cache_key, fp, summary, heuristic_keywords)
+    return summary, list(heuristic_keywords)
+
+
 def load_or_refresh_search_index(
     job_dir: Path,
     *,
@@ -281,9 +371,9 @@ def load_or_refresh_search_index(
     with _INDEX_CACHE_LOCK:
         cached = _INDEX_CACHE.get(cache_key)
         if cached is not None:
-            cached_fp, cached_name, cached_doc = cached
-            if cached_fp == fp and (not expected_name or cached_name == expected_name):
-                return cached_doc
+            if cached.fingerprint == fp and (not expected_name or cached.video_name == expected_name):
+                _INDEX_CACHE.move_to_end(cache_key)
+                return cached.doc
 
     index_path = job_dir / "artifacts" / INDEX_FILENAME
     disk_doc = _safe_read_json(index_path)
@@ -308,11 +398,50 @@ def load_or_refresh_search_index(
     return doc
 
 
+def _estimate_doc_bytes(doc: dict[str, Any]) -> int:
+    total = 1024
+    for key in (
+        "job_id",
+        "video_name",
+        "auto_title_vi",
+        "content_summary",
+        "heuristic_summary",
+        "source_type",
+        "source_channel",
+        "source_url",
+        "youtube_id",
+        "domain",
+        "domain_profile",
+        "notes",
+    ):
+        total += len(str(doc.get(key) or ""))
+    for term in doc.get("glossary") or ():
+        if isinstance(term, dict):
+            total += 128 + len(str(term.get("original") or "")) + len(str(term.get("vietnamese") or ""))
+    for cue in doc.get("cues") or ():
+        if isinstance(cue, dict):
+            total += 192 + len(str(cue.get("source_text") or "")) + len(str(cue.get("vi_text") or ""))
+    return total
+
+
 def _put_cache(key: str, fp: dict[str, str], name: str, doc: dict[str, Any]) -> None:
-    if len(_INDEX_CACHE) >= _MAX_CACHE_ENTRIES and key not in _INDEX_CACHE:
-        oldest_key = next(iter(_INDEX_CACHE))
-        _INDEX_CACHE.pop(oldest_key, None)
-    _INDEX_CACHE[key] = (fp, name, doc)
+    global _INDEX_CACHE_BYTES
+    if not _INDEX_CACHE:
+        _INDEX_CACHE_BYTES = 0
+    est_bytes = _estimate_doc_bytes(doc)
+    existing = _INDEX_CACHE.pop(key, None)
+    if existing is not None:
+        _INDEX_CACHE_BYTES = max(0, _INDEX_CACHE_BYTES - existing.est_bytes)
+    if est_bytes > _MAX_CACHE_BYTES:
+        return
+    while _INDEX_CACHE and (
+        len(_INDEX_CACHE) >= _MAX_CACHE_ENTRIES
+        or (_INDEX_CACHE_BYTES + est_bytes) > _MAX_CACHE_BYTES
+    ):
+        _, evicted = _INDEX_CACHE.popitem(last=False)
+        _INDEX_CACHE_BYTES = max(0, _INDEX_CACHE_BYTES - evicted.est_bytes)
+    _INDEX_CACHE[key] = _IndexCacheEntry(fingerprint=fp, video_name=name, doc=doc, est_bytes=est_bytes)
+    _INDEX_CACHE_BYTES += est_bytes
 
 
 def _format_timestamp_ms(start_ms: int) -> str:
@@ -357,18 +486,16 @@ def _extract_snippet(text: str, tokens: list[str], max_len: int = 120) -> str:
     return snippet
 
 
-def _token_matches(token: str, norm_text: str, words: set[str]) -> bool:
+def _token_matches(token: str, norm_text: str, words: set[str] | frozenset[str] | None = None) -> bool:
     if len(token) <= 2:
-        return token in words
+        if token not in norm_text:
+            return False
+        word_set = words if words is not None else norm_text.split()
+        return token in word_set
     return token in norm_text
 
 
-def match_job_index(index_doc: dict[str, Any], query: str) -> SearchMatch | None:
-    """Match a multi-token query against all indexed job fields and return ranked match."""
-    tokens = tokenize_search_query(query)
-    if not tokens:
-        return None
-
+def _build_candidates(index_doc: dict[str, Any]) -> tuple[list[tuple[int, str, str, str]], str]:
     candidates: list[tuple[int, str, str, str]] = []
 
     def add_field(weight: int, label: str, raw: str) -> None:
@@ -416,11 +543,22 @@ def match_job_index(index_doc: dict[str, Any], query: str) -> SearchMatch | None
         if source_text:
             add_field(20, f"Transcript {ts}", source_text)
 
+    combined_norm = " ".join(norm for _, _, _, norm in candidates)
+    return candidates, combined_norm
+
+
+def match_job_index(index_doc: dict[str, Any], query: str) -> SearchMatch | None:
+    """Match a multi-token query against all indexed job fields and return ranked match."""
+    tokens = tokenize_search_query(query)
+    if not tokens:
+        return None
+
+    need_words = any(len(token) <= 2 for token in tokens)
+    candidates, combined_norm = _build_candidates(index_doc)
     if not candidates:
         return None
 
-    combined_norm = " ".join(norm for _, _, _, norm in candidates)
-    combined_words = set(combined_norm.split())
+    combined_words = frozenset(combined_norm.split()) if (need_words and combined_norm) else None
     if not all(_token_matches(token, combined_norm, combined_words) for token in tokens):
         return None
 
@@ -431,7 +569,9 @@ def match_job_index(index_doc: dict[str, Any], query: str) -> SearchMatch | None
     best_raw = ""
     matched_fields = 0
     for weight, label, raw, norm in candidates:
-        field_words = set(norm.split())
+        if not any(token in norm for token in tokens):
+            continue
+        field_words = set(norm.split()) if need_words else None
         token_hits = sum(1 for token in tokens if _token_matches(token, norm, field_words))
         if token_hits == 0:
             continue

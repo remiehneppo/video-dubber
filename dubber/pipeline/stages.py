@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import shutil
 from collections.abc import Awaitable, Callable
@@ -776,7 +777,12 @@ def run_audio_extract(ctx: StageContext, copied_input: Path) -> int:
     ctx.store.save()
     original_wav = ctx.paths.audio_dir / "original.wav"
     ctx.ffmpeg.extract_audio(copied_input, original_wav)
-    shutil.copy2(original_wav, ctx.paths.audio_dir / "vocals.wav")
+    vocals_wav = ctx.paths.audio_dir / "vocals.wav"
+    vocals_wav.unlink(missing_ok=True)
+    try:
+        os.link(original_wav, vocals_wav)
+    except OSError:
+        shutil.copy2(original_wav, vocals_wav)
     duration_ms = ctx.ffmpeg.duration_ms(copied_input)
     StageArtifacts(ctx.paths, ctx.store, ctx.manifest).publish_json(
         stage=StageName.AUDIO_EXTRACT,
@@ -898,15 +904,18 @@ def run_asr(ctx: StageContext) -> None:
             clip_path = ctx.paths.audio_dir / "asr" / f"{segment_id}.wav"
             start_ms = int(segment["start_ms"])
             end_ms = int(segment["end_ms"])
-            ctx.ffmpeg.extract_audio_segment(
-                source_audio,
-                clip_path,
-                start_ms=start_ms,
-                duration_ms=end_ms - start_ms,
-            )
-            result = asyncio.run(
-                concurrency.run_asr(lambda: provider_bundle.asr.transcribe(clip_path, language="en"))
-            )
+            try:
+                ctx.ffmpeg.extract_audio_segment(
+                    source_audio,
+                    clip_path,
+                    start_ms=start_ms,
+                    duration_ms=end_ms - start_ms,
+                )
+                result = asyncio.run(
+                    concurrency.run_asr(lambda: provider_bundle.asr.transcribe(clip_path, language="en"))
+                )
+            finally:
+                clip_path.unlink(missing_ok=True)
             raw_payload = dict(result.raw)
             if result.confidence is not None:
                 raw_payload.setdefault("confidence", result.confidence)
@@ -951,6 +960,12 @@ def run_asr(ctx: StageContext) -> None:
 
         logger.info("stage asr provider concurrency=%s pending=%s", concurrency.asr_limit, len(pending))
         run_bounded(pending, transcribe, max_workers=concurrency.asr_limit, on_completion=save_completion, check_pause=ctx.check_pause)
+        asr_clip_dir = ctx.paths.audio_dir / "asr"
+        if asr_clip_dir.is_dir():
+            try:
+                asr_clip_dir.rmdir()
+            except OSError:
+                pass
     else:
         for index, segment in pending:
             ctx.check_pause()
@@ -3444,36 +3459,39 @@ def _render_mixing(ctx: StageContext, copied_input: Path, tts_audio: Path, durat
     ctx.ffmpeg.mux_video_audio(copied_input, final_audio, muxed_video)
     subtitle_ass_path: Path | None = None
     if ctx.config.subtitles.enabled:
-        if ctx.config.subtitles.mode != "burn_in":
-            raise ValueError(f"Unsupported subtitles.mode: {ctx.config.subtitles.mode}")
-        subtitle_ass_path = (export_dir / "subtitles.ass") if export_dir else ctx.paths.artifact_path("subtitles.ass")
-        video_width, video_height = _video_dimensions(ctx.ffmpeg.probe(muxed_video))
-        words: list[dict[str, Any]] | None = None
-        if ctx.paths.artifact_path("word_timeline.v1.json").exists():
-            words = ctx.artifact_json("word_timeline.v1.json").get("words", [])
-        elif ctx.paths.artifact_path("transcript.v1.json").exists():
-            transcript_payload = ctx.artifact_json("transcript.v1.json")
-            words = [
-                word
-                for segment in transcript_payload.get("segments", [])
-                if isinstance(segment, dict)
-                for word in segment.get("words", [])
-                if isinstance(word, dict)
-            ]
-        subtitle_ass_path.write_text(
-            render_ass(
-                build_spoken_subtitle_cues(
-                    ctx.artifact_json("spoken_cues.v1.json"),
-                    words=words,
-                    config=ctx.config.subtitles,
+        try:
+            if ctx.config.subtitles.mode != "burn_in":
+                raise ValueError(f"Unsupported subtitles.mode: {ctx.config.subtitles.mode}")
+            subtitle_ass_path = (export_dir / "subtitles.ass") if export_dir else ctx.paths.artifact_path("subtitles.ass")
+            video_width, video_height = _video_dimensions(ctx.ffmpeg.probe(muxed_video))
+            words: list[dict[str, Any]] | None = None
+            if ctx.paths.artifact_path("word_timeline.v1.json").exists():
+                words = ctx.artifact_json("word_timeline.v1.json").get("words", [])
+            elif ctx.paths.artifact_path("transcript.v1.json").exists():
+                transcript_payload = ctx.artifact_json("transcript.v1.json")
+                words = [
+                    word
+                    for segment in transcript_payload.get("segments", [])
+                    if isinstance(segment, dict)
+                    for word in segment.get("words", [])
+                    if isinstance(word, dict)
+                ]
+            subtitle_ass_path.write_text(
+                render_ass(
+                    build_spoken_subtitle_cues(
+                        ctx.artifact_json("spoken_cues.v1.json"),
+                        words=words,
+                        config=ctx.config.subtitles,
+                    ),
+                    ctx.config.subtitles,
+                    video_width=video_width,
+                    video_height=video_height,
                 ),
-                ctx.config.subtitles,
-                video_width=video_width,
-                video_height=video_height,
-            ),
-            encoding="utf-8",
-        )
-        ctx.ffmpeg.burn_in_subtitles(muxed_video, subtitle_ass_path, output_video)
+                encoding="utf-8",
+            )
+            ctx.ffmpeg.burn_in_subtitles(muxed_video, subtitle_ass_path, output_video)
+        finally:
+            muxed_video.unlink(missing_ok=True)
     qa_path = (export_dir or ctx.paths.output_dir) / f"{copied_input.stem}_vi.qa.json"
     tts_manifest_path = ctx.paths.artifact_path("tts_manifest.v2.json")
     tts_manifest = read_json(tts_manifest_path) if tts_manifest_path.exists() else {"segments": []}

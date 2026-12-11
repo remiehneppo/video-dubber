@@ -1,12 +1,27 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
 from dubber.mixing.ducking import build_commentary_filter
+
+
+def ffmpeg_threads(default_cap: int = 4) -> str:
+    """Return a bounded FFmpeg thread count string to prevent multi-process CPU/RAM contention."""
+    raw = os.environ.get("VIDEO_DUBBER_FFMPEG_THREADS", "").strip()
+    if raw:
+        try:
+            value = int(raw)
+            if value >= 1:
+                return str(value)
+        except ValueError:
+            pass
+    cpu_count = os.cpu_count() or 2
+    return str(max(1, min(default_cap, cpu_count // 2)))
 
 
 class FFmpegAdapter:
@@ -39,9 +54,15 @@ class FFmpegAdapter:
 
     def extract_audio(self, input_video: Path, output_wav: Path) -> None:
         output_wav.parent.mkdir(parents=True, exist_ok=True)
+        threads = ffmpeg_threads()
         subprocess.run(
             [
                 "ffmpeg",
+                "-nostdin",
+                "-filter_threads",
+                threads,
+                "-threads",
+                threads,
                 "-y",
                 "-i",
                 str(input_video),
@@ -52,6 +73,8 @@ class FFmpegAdapter:
                 "44100",
                 "-c:a",
                 "pcm_s16le",
+                "-threads",
+                threads,
                 str(output_wav),
             ],
             check=True,
@@ -68,6 +91,11 @@ class FFmpegAdapter:
         subprocess.run(
             [
                 "ffmpeg",
+                "-nostdin",
+                "-filter_threads",
+                "1",
+                "-threads",
+                "1",
                 "-y",
                 "-ss",
                 f"{start_ms / 1000:.3f}",
@@ -82,6 +110,8 @@ class FFmpegAdapter:
                 "16000",
                 "-c:a",
                 "pcm_s16le",
+                "-threads",
+                "1",
                 str(output_wav),
             ],
             check=True,
@@ -100,12 +130,20 @@ class FFmpegAdapter:
         final_loudness_normalization: bool = True,
     ) -> None:
         output_audio.parent.mkdir(parents=True, exist_ok=True)
+        threads = ffmpeg_threads()
         subprocess.run(
             [
                 "ffmpeg",
+                "-nostdin",
+                "-filter_complex_threads",
+                threads,
                 "-y",
+                "-threads",
+                threads,
                 "-i",
                 str(original_audio),
+                "-threads",
+                threads,
                 "-i",
                 str(tts_audio),
                 "-filter_complex",
@@ -118,6 +156,8 @@ class FFmpegAdapter:
                 "[out]",
                 "-c:a",
                 "pcm_s16le",
+                "-threads",
+                threads,
                 str(output_audio),
             ],
             check=True,
@@ -130,6 +170,11 @@ class FFmpegAdapter:
         subprocess.run(
             [
                 "ffmpeg",
+                "-nostdin",
+                "-filter_threads",
+                "1",
+                "-threads",
+                "1",
                 "-y",
                 "-i",
                 str(input_audio),
@@ -141,6 +186,8 @@ class FFmpegAdapter:
                 "44100",
                 "-c:a",
                 "pcm_s16le",
+                "-threads",
+                "1",
                 str(output_audio),
             ],
             check=True,
@@ -167,9 +214,10 @@ class FFmpegAdapter:
                     groups.append((group_audio, start_ms))
                 self.assemble_commentary_track(groups, output_audio)
             return
-        command: list[str] = ["ffmpeg", "-y"]
+        threads = ffmpeg_threads()
+        command: list[str] = ["ffmpeg", "-nostdin", "-filter_complex_threads", threads, "-y"]
         for audio_path, _ in segments:
-            command.extend(["-i", str(audio_path)])
+            command.extend(["-threads", "1", "-i", str(audio_path)])
         filter_parts: list[str] = []
         delayed_labels: list[str] = []
         for index, (_, start_ms) in enumerate(segments):
@@ -191,6 +239,8 @@ class FFmpegAdapter:
                 "44100",
                 "-c:a",
                 "pcm_s16le",
+                "-threads",
+                threads,
                 str(output_audio),
             ]
         )
@@ -204,12 +254,18 @@ class FFmpegAdapter:
 
     def mux_video_audio(self, input_video: Path, input_audio: Path, output_video: Path) -> None:
         output_video.parent.mkdir(parents=True, exist_ok=True)
+        threads = ffmpeg_threads()
         subprocess.run(
             [
                 "ffmpeg",
+                "-nostdin",
                 "-y",
+                "-threads",
+                threads,
                 "-i",
                 str(input_video),
+                "-threads",
+                "1",
                 "-i",
                 str(input_audio),
                 "-map",
@@ -220,6 +276,8 @@ class FFmpegAdapter:
                 "copy",
                 "-c:a",
                 "aac",
+                "-threads",
+                threads,
                 "-shortest",
                 str(output_video),
             ],
@@ -230,9 +288,15 @@ class FFmpegAdapter:
 
     def burn_in_subtitles(self, input_video: Path, subtitle_ass: Path, output_video: Path) -> None:
         output_video.parent.mkdir(parents=True, exist_ok=True)
+        threads = ffmpeg_threads()
         subprocess.run(
             [
                 "ffmpeg",
+                "-nostdin",
+                "-filter_threads",
+                threads,
+                "-threads",
+                threads,
                 "-y",
                 "-i",
                 str(input_video),
@@ -244,6 +308,8 @@ class FFmpegAdapter:
                 "veryfast",
                 "-crf",
                 "18",
+                "-threads",
+                threads,
                 "-c:a",
                 "copy",
                 "-movflags",

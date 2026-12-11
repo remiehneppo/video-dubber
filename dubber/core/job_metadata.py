@@ -18,7 +18,22 @@ _VIDEO_EXTENSION_RE = re.compile(r"\.(?:mp4|mov|mkv|webm|avi|m4v)$", re.IGNORECA
 _CONTROL_CHAR_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
 _NOTES_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
 _SEPARATOR_PUNCT_RE = re.compile(r"[,.;:!?()\[\]{}\"'`~|/\\—–_-]+")
+_WHITESPACE_RE = re.compile(r"\s+")
 _ASCII_SLUG_PART_RE = re.compile(r"[a-z0-9]+")
+
+
+def _build_latin_fold_table() -> dict[int, str]:
+    table: dict[int, str] = {}
+    for cp in (*range(0x00C0, 0x0250), *range(0x1E00, 0x1F00)):
+        folded = chr(cp).casefold().replace("đ", "d")
+        decomposed = unicodedata.normalize("NFD", folded)
+        stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+        if stripped.isascii():
+            table[cp] = stripped
+    return table
+
+
+_LATIN_FOLD_TABLE = _build_latin_fold_table()
 _GENERIC_NAME_RE = re.compile(
     r"^(?:"
     r"youtube_[A-Za-z0-9_-]{11}"
@@ -38,11 +53,16 @@ def normalize_search_text(text: object) -> str:
     raw = str(text).strip()
     if not raw:
         return ""
-    lowered = raw.casefold().replace("đ", "d")
-    decomposed = unicodedata.normalize("NFD", lowered)
-    without_marks = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
-    separated = _SEPARATOR_PUNCT_RE.sub(" ", without_marks)
-    return re.sub(r"\s+", " ", separated).strip()
+    lowered = raw.casefold()
+    if not lowered.isascii():
+        translated = lowered.translate(_LATIN_FOLD_TABLE)
+        if translated.isascii():
+            lowered = translated
+        else:
+            decomposed = unicodedata.normalize("NFD", lowered.replace("đ", "d"))
+            lowered = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    separated = _SEPARATOR_PUNCT_RE.sub(" ", lowered)
+    return _WHITESPACE_RE.sub(" ", separated).strip()
 
 
 def tokenize_search_query(query: object) -> list[str]:

@@ -25,7 +25,7 @@ class SourceEdits(Approval):
     segments: list[SourceEdit] = Field(min_length=1, max_length=10000)
 
 
-def register_workflow_routes(app, paths_for, lock, editor, tasks_resume):
+def register_workflow_routes(app, paths_for, lock, editor, tasks_resume, *, schedule_task=None):
     def snapshot(paths):
         root = paths.root
         phase = workflow.phase(root)
@@ -101,7 +101,10 @@ def register_workflow_routes(app, paths_for, lock, editor, tasks_resume):
                 store.mark_stage(StageName.TTS, StageStatus.PENDING)
                 store.save()
             reserve(paths)
-            tasks.add_task(tasks_resume, paths)
+            if schedule_task is not None:
+                schedule_task(tasks, tasks_resume, paths)
+            else:
+                tasks.add_task(tasks_resume, paths)
         return {"status": "queued"}
 
     @app.post("/api/jobs/{job_id}/workflow/publish", status_code=202)
@@ -127,7 +130,10 @@ def register_workflow_routes(app, paths_for, lock, editor, tasks_resume):
             store.mark_stage(StageName.MIXING, StageStatus.PENDING)
             store.save()
             reserve(paths)
-            tasks.add_task(tasks_resume, paths)
+            if schedule_task is not None:
+                schedule_task(tasks, tasks_resume, paths)
+            else:
+                tasks.add_task(tasks_resume, paths)
         return {"status": "queued"}
 
     @app.post("/api/jobs/{job_id}/workflow/pause", status_code=202)

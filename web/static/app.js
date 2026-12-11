@@ -35,7 +35,8 @@ document.addEventListener("DOMContentLoaded", () => {
     if (event.target.matches("[data-field]")) state.dirty = true;
   });
   refreshAll().then(route);
-  window.setInterval(refreshAll, 5000);
+  window.setInterval(() => { if (!document.hidden) refreshAll(); }, 5000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshAll(); });
 });
 
 function bindNavigation() {
@@ -67,6 +68,7 @@ async function route() {
     history.replaceState(null, "", state.route || "#jobs"); return;
   }
   state.route = hash; state.epoch++; state.dirty = false; state.reviewJob = null; state.cueDrafts.clear();
+  if (typeof Studio !== "undefined" && Studio.unmount) Studio.unmount();
   document.getElementById("job-review").hidden = true;
   document.getElementById("review-content").innerHTML = "";
   const match = hash.match(/^#jobs\/([^/]+)(\/review)?$/);
@@ -479,10 +481,15 @@ async function refreshAll() {
   sync.classList.add("loading");
   sync.querySelector("b").textContent = "Đang đồng bộ";
   try {
-    const [jobs, batches, meta] = await Promise.all([api("/api/jobs"), api("/api/batches"), api("/api/meta")]);
+    const requests = [api("/api/jobs"), api("/api/batches")];
+    if (!state.metaLoaded) requests.push(api("/api/meta"));
+    const [jobs, batches, meta] = await Promise.all(requests);
     state.jobs = jobs.jobs || [];
     state.batches = batches.batches || [];
-    state.meta = meta;
+    if (meta) {
+      state.meta = meta;
+      state.metaLoaded = true;
+    }
     for (const job of state.jobs) {
       const queued = state.queued.get(job.job_id);
       if (queued && (job.status === "running" || job.status === "completed" || job.updated_at !== queued)) state.queued.delete(job.job_id);
@@ -557,6 +564,35 @@ function renderJobs() {
   if (!usingServerResults) {
     jobs = [...jobs].sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
   }
+
+  const jobsSig = JSON.stringify([
+    query,
+    sourceType,
+    status,
+    jobs.map((job) => [
+      job.job_id,
+      job.video_name,
+      job.auto_title_vi,
+      job.content_summary,
+      job.status,
+      job.interrupted_recoverable,
+      job.current_stage,
+      job.progress,
+      job.completed_stages,
+      job.total_stages,
+      job.updated_at,
+      job.has_output,
+      job.match_source,
+      job.match_snippet,
+      job.batch_id,
+      job.source_type,
+      job.source_channel,
+      job.domain,
+      (job.tags || []).join(","),
+    ]),
+  ]);
+  if (state.jobsRenderSignature === jobsSig) return;
+  state.jobsRenderSignature = jobsSig;
 
   const body = document.getElementById("jobs-body");
   body.innerHTML = jobs.map((job) => {
@@ -736,14 +772,36 @@ async function loadJob(jobId, review = false, polling = false) {
   const completed = Object.keys(STAGES).filter(name => job.stages?.[name]?.status === "completed").length;
   const existingEditor = document.getElementById("metadata-editor-form");
   const isEditingMeta = Boolean(polling && existingEditor && !existingEditor.hidden);
-  if (!isEditingMeta) {
+  const headingSig = JSON.stringify([
+    job.job_id,
+    job.video_name,
+    job.status,
+    job.interrupted_recoverable,
+    job.source_type,
+    job.source_channel,
+    job.source_url,
+    job.domain,
+    job.tags,
+    job.notes,
+    job.auto_title_vi,
+    job.content_summary,
+    job.keywords,
+  ]);
+  const headingEl = document.getElementById("job-heading");
+  if (!isEditingMeta && (!polling || headingEl?.dataset.signature !== headingSig)) {
     renderJobHeading(job);
+    if (headingEl) headingEl.dataset.signature = headingSig;
   }
-  document.getElementById("step-count").textContent = `${completed}/8 bước hoàn tất · không phải ước tính thời gian`;
-  document.getElementById("stage-list").innerHTML = Object.entries(STAGES).map(([name, label], index) => {
-    const stage = job.stages?.[name] || {};
-    return `<div class="stage-row"><span class="stage-mark ${safeClass(stage.status)}">${stage.status === "completed" ? "✓" : index + 1}</span><strong>${label}${Number.isInteger(stage.total) && stage.total > 0 ? `<small>${stage.done || 0}/${stage.total}</small>` : ""}</strong><span class="badge ${safeClass(stage.status)}">${labels[stage.status] || "Đang chờ"}</span></div>`;
-  }).join("");
+  const stageSig = JSON.stringify(job.stages || {});
+  const stageList = document.getElementById("stage-list");
+  if (stageList && (!polling || stageList.dataset.signature !== stageSig)) {
+    stageList.dataset.signature = stageSig;
+    document.getElementById("step-count").textContent = `${completed}/8 bước hoàn tất · không phải ước tính thời gian`;
+    stageList.innerHTML = Object.entries(STAGES).map(([name, label], index) => {
+      const stage = job.stages?.[name] || {};
+      return `<div class="stage-row"><span class="stage-mark ${safeClass(stage.status)}">${stage.status === "completed" ? "✓" : index + 1}</span><strong>${label}${Number.isInteger(stage.total) && stage.total > 0 ? `<small>${stage.done || 0}/${stage.total}</small>` : ""}</strong><span class="badge ${safeClass(stage.status)}">${labels[stage.status] || "Đang chờ"}</span></div>`;
+    }).join("");
+  }
   const queued = state.queued.has(jobId);
   const active = queued || (!job.interrupted_recoverable && ["running", "pending", "pause_requested"].includes(job.status));
   const signature = JSON.stringify([job.status, job.interrupted_recoverable, job.tts_review_recoverable, job.last_error, queued, review]);

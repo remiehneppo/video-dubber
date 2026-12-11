@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import math
-import struct
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from dubber.audio.pcm import decode_pcm16_le, pcm_rms
 from dubber.audio.silero_vad import SileroVadUnavailable, detect_silero_segments
 
 
@@ -169,13 +168,14 @@ def _read_frames(wav_path: Path, frame_ms: int) -> tuple[list[_Frame], int]:
 def _rms(raw: bytes, sample_width: int, channels: int) -> int:
     if sample_width != 2:
         raise ValueError("Only 16-bit PCM WAV files are supported")
-    samples = struct.unpack(f"<{len(raw) // 2}h", raw)
-    if not samples:
+    if not raw:
+        return 0
+    samples = decode_pcm16_le(raw)
+    if len(samples) == 0:
         return 0
     if channels > 1:
         samples = samples[::channels]
-    square_mean = sum(sample * sample for sample in samples) / len(samples)
-    return int(math.sqrt(square_mean))
+    return int(pcm_rms(samples))
 
 
 def _speech_intervals(frames: list[_Frame], threshold: float) -> list[_Interval]:

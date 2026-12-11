@@ -110,6 +110,21 @@ def _format_url_host(host: str) -> str:
     return clean
 
 
+_ACTIVE_MANAGERS_LOCK = threading.Lock()
+_ACTIVE_MANAGERS: weakref.WeakSet[LlamaCppServerManager] = weakref.WeakSet()
+_ATEXIT_REGISTERED = False
+
+
+def _cleanup_all_managers() -> None:
+    with _ACTIVE_MANAGERS_LOCK:
+        managers = list(_ACTIVE_MANAGERS)
+    for manager in managers:
+        try:
+            manager.close()
+        except Exception:
+            pass
+
+
 class LlamaCppServerManager:
     """Thread-safe lazy lifecycle manager for a local llama-server child process."""
 
@@ -141,7 +156,6 @@ class LlamaCppServerManager:
         self._base_url: str = ""
         self._stderr_file: Any = None
         self._stderr_path: Path | None = None
-        self._atexit_registered = False
 
     def ensure_started(self) -> str:
         with self._lock:
@@ -180,10 +194,12 @@ class LlamaCppServerManager:
                 stdout=subprocess.DEVNULL,
                 stderr=self._stderr_file,
             )
-            if not self._atexit_registered:
-                weak_self = weakref.ref(self)
-                atexit.register(_atexit_cleanup, weak_self)
-                self._atexit_registered = True
+            global _ATEXIT_REGISTERED
+            with _ACTIVE_MANAGERS_LOCK:
+                _ACTIVE_MANAGERS.add(self)
+                if not _ATEXIT_REGISTERED:
+                    atexit.register(_cleanup_all_managers)
+                    _ATEXIT_REGISTERED = True
 
             root_url = f"http://{_format_url_host(self.host)}:{bound_port}"
             try:
@@ -265,12 +281,8 @@ class LlamaCppServerManager:
             except OSError:
                 pass
             self._stderr_path = None
-
-
-def _atexit_cleanup(ref: weakref.ref[LlamaCppServerManager]) -> None:
-    manager = ref()
-    if manager is not None:
-        manager.close()
+        with _ACTIVE_MANAGERS_LOCK:
+            _ACTIVE_MANAGERS.discard(self)
 
 
 class LlamaCppServerLLMProvider:
@@ -291,17 +303,24 @@ class LlamaCppServerLLMProvider:
         self.max_attempts = max_attempts
         self.retry_delay_sec = retry_delay_sec
         self.request_timeout_sec = request_timeout_sec
+        self._delegate_lock = threading.Lock()
+        self._cached_delegate: tuple[str, OpenAICompatibleLLMProvider] | None = None
 
     def _delegate(self) -> OpenAICompatibleLLMProvider:
         base_url = self.manager.ensure_started()
-        return OpenAICompatibleLLMProvider(
-            base_url=base_url,
-            api_key="local-llama",
-            model=self.model,
-            max_attempts=self.max_attempts,
-            retry_delay_sec=self.retry_delay_sec,
-            request_timeout_sec=self.request_timeout_sec,
-        )
+        with self._delegate_lock:
+            if self._cached_delegate is not None and self._cached_delegate[0] == base_url:
+                return self._cached_delegate[1]
+            provider = OpenAICompatibleLLMProvider(
+                base_url=base_url,
+                api_key="local-llama",
+                model=self.model,
+                max_attempts=self.max_attempts,
+                retry_delay_sec=self.retry_delay_sec,
+                request_timeout_sec=self.request_timeout_sec,
+            )
+            self._cached_delegate = (base_url, provider)
+            return provider
 
     async def complete_text(
         self,
@@ -356,4 +375,6 @@ class LlamaCppServerLLMProvider:
         return await self._delegate().complete_json(system_prompt, user_prompt, schema)
 
     def close(self) -> None:
+        with self._delegate_lock:
+            self._cached_delegate = None
         self.manager.close()

@@ -21,6 +21,18 @@ class ProviderConfigError(ValueError):
     pass
 
 
+def _close_unique_resources(resources: tuple[Any, ...], *, skip_ids: set[int] | None = None) -> None:
+    seen: set[int] = set(skip_ids) if skip_ids is not None else set()
+    for resource in resources:
+        res_id = id(resource)
+        if res_id in seen:
+            continue
+        seen.add(res_id)
+        close_fn = getattr(resource, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
 @dataclass(frozen=True)
 class ProviderBundle:
     asr: Any
@@ -33,15 +45,22 @@ class ProviderBundle:
     def llm_for(self, role: str) -> Any:
         return self.role_llms.get(role, self.llm)
 
-    def close(self) -> None:
-        seen: set[int] = set()
-        for resource in self._managed_resources:
-            if id(resource) in seen:
+    def release_resources_not_used_by(self, remaining_roles: set[str]) -> None:
+        keep_ids: set[int] = set()
+        for provider in (
+            self.llm,
+            *(self.role_llms.get(role) for role in remaining_roles),
+        ):
+            if provider is None:
                 continue
-            seen.add(id(resource))
-            close_fn = getattr(resource, "close", None)
-            if callable(close_fn):
-                close_fn()
+            keep_ids.add(id(provider))
+            manager = getattr(provider, "manager", None)
+            if manager is not None:
+                keep_ids.add(id(manager))
+        _close_unique_resources(self._managed_resources, skip_ids=keep_ids)
+
+    def close(self) -> None:
+        _close_unique_resources(self._managed_resources)
 
 
 def llm_for_role(bundle: object, role: str) -> object:
