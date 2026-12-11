@@ -97,6 +97,7 @@ def load_config_mapping(raw: dict[str, Any]) -> DubberConfig:
             max_context_words=int(translation.get("max_context_words", 350)),
             context_overlap_words=int(translation.get("context_overlap_words", 40)),
             target_segment_count=int(translation.get("target_segment_count", 6)),
+            auto_job_summary=bool(translation.get("auto_job_summary", False)),
         ),
         source_normalization=SourceNormalizationConfig(
             llm_adjudication=bool(source_normalization.get("llm_adjudication", False)),

@@ -13,6 +13,7 @@ from dubber.core.enums import (
     StageStatus,
     TranslationMode,
 )
+from dubber.core.job_metadata import JobMetadata
 
 
 def utc_now_iso() -> str:
@@ -100,6 +101,7 @@ class TranslationConfig:
     max_context_words: int = 350
     context_overlap_words: int = 40
     target_segment_count: int = 6
+    auto_job_summary: bool = False
 
 
 @dataclass(frozen=True)
@@ -449,10 +451,66 @@ class JobState:
     created_at: str
     updated_at: str
     video_title: str | None = None
+    title_source: str | None = None
+    source_type: str | None = None
+    source_url: str | None = None
+    source_channel: str | None = None
+    youtube_id: str | None = None
+    auto_title_vi: str | None = None
+    content_summary: str | None = None
+    keywords: tuple[str, ...] = ()
+    tags: tuple[str, ...] = ()
+    notes: str | None = None
+
+    @property
+    def metadata(self) -> JobMetadata:
+        return JobMetadata(
+            video_title=self.video_title,
+            title_source=self.title_source,
+            source_type=self.source_type,
+            source_url=self.source_url,
+            source_channel=self.source_channel,
+            youtube_id=self.youtube_id,
+            auto_title_vi=self.auto_title_vi,
+            content_summary=self.content_summary,
+            keywords=self.keywords,
+            tags=self.tags,
+            notes=self.notes,
+        )
 
     @classmethod
-    def create(cls, job_id: str, input_file: Path, video_title: str | None = None) -> JobState:
+    def create(
+        cls,
+        job_id: str,
+        input_file: Path,
+        video_title: str | None = None,
+        *,
+        metadata: JobMetadata | None = None,
+        title_source: str | None = None,
+        source_type: str | None = None,
+        source_url: str | None = None,
+        source_channel: str | None = None,
+        youtube_id: str | None = None,
+        auto_title_vi: str | None = None,
+        content_summary: str | None = None,
+        keywords: tuple[str, ...] = (),
+        tags: tuple[str, ...] = (),
+        notes: str | None = None,
+    ) -> JobState:
         now = utc_now_iso()
+        meta = metadata or JobMetadata(
+            video_title=video_title,
+            title_source=title_source,
+            source_type=source_type,
+            source_url=source_url,
+            source_channel=source_channel,
+            youtube_id=youtube_id,
+            auto_title_vi=auto_title_vi,
+            content_summary=content_summary,
+            keywords=tuple(keywords),
+            tags=tuple(tags),
+            notes=notes,
+        )
         return cls(
             schema_version="1.0",
             job_id=job_id,
@@ -463,7 +521,17 @@ class JobState:
             last_error=None,
             created_at=now,
             updated_at=now,
-            video_title=video_title,
+            video_title=meta.video_title,
+            title_source=meta.title_source,
+            source_type=meta.source_type,
+            source_url=meta.source_url,
+            source_channel=meta.source_channel,
+            youtube_id=meta.youtube_id,
+            auto_title_vi=meta.auto_title_vi,
+            content_summary=meta.content_summary,
+            keywords=meta.keywords,
+            tags=meta.tags,
+            notes=meta.notes,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -478,8 +546,7 @@ class JobState:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
-        if self.video_title:
-            payload["video_title"] = self.video_title
+        payload.update(self.metadata.to_dict())
         return payload
 
     @classmethod
@@ -490,7 +557,8 @@ class JobState:
         stages = {stage: StageProgress() for stage in StageName}
         for name, progress in raw_stages.items():
             stages[StageName(str(name))] = StageProgress.from_dict(progress)  # type: ignore[arg-type]
-        video_title = str(data["video_title"]).strip() if data.get("video_title") else None
+
+        meta = JobMetadata.from_dict(data)
         return cls(
             schema_version=str(data["schema_version"]),
             job_id=str(data["job_id"]),
@@ -501,5 +569,15 @@ class JobState:
             last_error=str(data["last_error"]) if data.get("last_error") is not None else None,
             created_at=str(data["created_at"]),
             updated_at=str(data["updated_at"]),
-            video_title=video_title,
+            video_title=meta.video_title,
+            title_source=meta.title_source,
+            source_type=meta.source_type,
+            source_url=meta.source_url,
+            source_channel=meta.source_channel,
+            youtube_id=meta.youtube_id,
+            auto_title_vi=meta.auto_title_vi,
+            content_summary=meta.content_summary,
+            keywords=meta.keywords,
+            tags=meta.tags,
+            notes=meta.notes,
         )

@@ -53,3 +53,19 @@ class TranslationMode(str, Enum):
     LLM_JSON = "llm_json"
     MT_PLAIN = "mt_plain"
 
+
+class JobTitleSource(str, Enum):
+    USER = "user"
+    YOUTUBE = "youtube"
+    UPLOAD = "upload"
+    HOST = "host"
+    CLI = "cli"
+    AUTO = "auto"
+
+
+class JobSourceType(str, Enum):
+    YOUTUBE = "youtube"
+    UPLOAD = "upload"
+    HOST = "host"
+    CLI = "cli"
+

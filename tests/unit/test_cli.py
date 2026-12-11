@@ -803,3 +803,50 @@ def test_batch_scan_filters_non_video_and_sorts_stably(tmp_path: Path) -> None:
     inputs = BatchManager().scan_inputs(tmp_path, [".mp4", ".mov"])
 
     assert [path.name for path in inputs] == ["A.mov", "b.MP4"]
+
+
+def test_cli_jobs_search_and_rename(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    workspace = tmp_path / "workspace"
+    p1 = WorkspacePaths.create(workspace, "job_search_one")
+    s1 = CheckpointStore.create(
+        p1.job_state_file,
+        job_id="job_search_one",
+        input_file=Path("input/youtube_BaW_jenozKc.mp4"),
+        video_title="Calculus Fundamentals",
+        source_channel="3Blue1Brown",
+    )
+    s1.mark_job(JobStatus.COMPLETED)
+    s1.save()
+    write_json_atomic(p1.artifact_path("dubbing_cues.v3.json"), {
+        "schema_version": "3.0",
+        "cues": [{
+            "cue_id": "cue_1",
+            "start_ms": 15_000,
+            "end_ms": 18_000,
+            "source_text": "Derivatives measure rate of change.",
+            "display_text": "Đạo hàm đo tốc độ biến thiên.",
+            "spoken_text": "Đạo hàm đo tốc độ biến thiên.",
+        }],
+    })
+
+    assert main(["jobs", "--workspace", str(workspace), "--search", "bien thien"]) == 0
+    out = capsys.readouterr().out
+    assert "job_search_one" in out
+    assert "Calculus Fundamentals" in out
+    assert "Bản dịch 00:15" in out
+
+    assert main([
+        "rename",
+        "--workspace", str(workspace),
+        "--job", "job_search_one",
+        "--title", "Nguyên lý Giải tích",
+        "--tag", "toán",
+        "--tag", "cơ bản",
+        "--notes", "Đã kiểm tra",
+    ]) == 0
+    renamed = json.loads(capsys.readouterr().out)
+    assert renamed["video_title"] == "Nguyên lý Giải tích"
+    assert renamed["tags"] == ["toán", "cơ bản"]
+    assert renamed["notes"] == "Đã kiểm tra"
+    assert (p1.root / "video_title.txt").read_text(encoding="utf-8") == "Nguyên lý Giải tích"
+

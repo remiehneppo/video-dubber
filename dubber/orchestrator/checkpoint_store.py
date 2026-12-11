@@ -1,11 +1,24 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from dubber.core.enums import JobStatus, StageName, StageStatus
 from dubber.core.io import read_json, write_json_atomic
+from dubber.core.job_metadata import (
+    JobMetadata,
+    sanitize_job_title,
+    sanitize_keywords,
+    sanitize_notes,
+    sanitize_source_type,
+    sanitize_tags,
+    sanitize_title_source,
+)
 from dubber.core.models import JobState, StageProgress, utc_now_iso
+
+_UNSET: Any = object()
 
 
 class CheckpointStore:
@@ -21,10 +34,38 @@ class CheckpointStore:
         job_id: str,
         input_file: Path,
         video_title: str | None = None,
+        metadata: JobMetadata | None = None,
+        title_source: str | None = None,
+        source_type: str | None = None,
+        source_url: str | None = None,
+        source_channel: str | None = None,
+        youtube_id: str | None = None,
+        auto_title_vi: str | None = None,
+        content_summary: str | None = None,
+        keywords: Iterable[object] | None = None,
+        tags: Iterable[object] | str | None = None,
+        notes: str | None = None,
     ) -> CheckpointStore:
+        clean_meta = metadata or JobMetadata.clean(
+            video_title=video_title,
+            title_source=title_source,
+            source_type=source_type,
+            source_url=source_url,
+            source_channel=source_channel,
+            youtube_id=youtube_id,
+            auto_title_vi=auto_title_vi,
+            content_summary=content_summary,
+            keywords=keywords,
+            tags=tags,
+            notes=notes,
+        )
         return cls(
             state_path=state_path,
-            state=JobState.create(job_id=job_id, input_file=input_file, video_title=video_title),
+            state=JobState.create(
+                job_id=job_id,
+                input_file=input_file,
+                metadata=clean_meta,
+            ),
         )
 
     @classmethod
@@ -60,12 +101,51 @@ class CheckpointStore:
         )
 
     def set_video_title(self, video_title: str | None) -> None:
-        cleaned = str(video_title).strip() if video_title else None
         self.state = replace(
             self.state,
-            video_title=cleaned or None,
+            video_title=sanitize_job_title(video_title),
             updated_at=utc_now_iso(),
         )
+
+    def update_metadata(
+        self,
+        *,
+        video_title: object = _UNSET,
+        title_source: object = _UNSET,
+        source_type: object = _UNSET,
+        source_url: object = _UNSET,
+        source_channel: object = _UNSET,
+        youtube_id: object = _UNSET,
+        auto_title_vi: object = _UNSET,
+        content_summary: object = _UNSET,
+        keywords: object = _UNSET,
+        tags: object = _UNSET,
+        notes: object = _UNSET,
+    ) -> None:
+        updates: dict[str, Any] = {"updated_at": utc_now_iso()}
+        if video_title is not _UNSET:
+            updates["video_title"] = sanitize_job_title(video_title)
+        if title_source is not _UNSET:
+            updates["title_source"] = sanitize_title_source(title_source)
+        if source_type is not _UNSET:
+            updates["source_type"] = sanitize_source_type(source_type)
+        if source_url is not _UNSET:
+            updates["source_url"] = str(source_url).strip() or None if source_url else None
+        if source_channel is not _UNSET:
+            updates["source_channel"] = sanitize_job_title(source_channel)
+        if youtube_id is not _UNSET:
+            updates["youtube_id"] = str(youtube_id).strip() or None if youtube_id else None
+        if auto_title_vi is not _UNSET:
+            updates["auto_title_vi"] = sanitize_job_title(auto_title_vi)
+        if content_summary is not _UNSET:
+            updates["content_summary"] = sanitize_notes(content_summary)
+        if keywords is not _UNSET:
+            updates["keywords"] = sanitize_keywords(keywords)  # type: ignore[arg-type]
+        if tags is not _UNSET:
+            updates["tags"] = sanitize_tags(tags)  # type: ignore[arg-type]
+        if notes is not _UNSET:
+            updates["notes"] = sanitize_notes(notes)
+        self.state = replace(self.state, **updates)
 
     def reset_from(self, stage: StageName) -> None:
         reset = False

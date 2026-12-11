@@ -14,6 +14,7 @@ from dubber.core.enums import JobStatus, StageName, StageStatus
 from dubber.core.io import read_json, write_json_atomic
 from dubber.core.paths import WorkspacePaths
 from dubber.core.models import utc_now_iso
+from dubber.core.job_metadata import JobMetadata, generate_job_id
 from dubber.core.job_control import exclusive_job, job_lock, JobPaused
 from dubber.pipeline import workflow
 from dubber.orchestrator.artifact_manifest import ArtifactManifest
@@ -56,6 +57,13 @@ class RunOptions:
     tts_model: str | None = None
     tts_voice: str | None = None
     video_title: str | None = None
+    title_source: str | None = None
+    source_type: str | None = None
+    source_url: str | None = None
+    source_channel: str | None = None
+    youtube_id: str | None = None
+    tags: tuple[str, ...] = ()
+    notes: str | None = None
     stage_model_overrides: tuple[tuple[str, str], ...] = ()
 
 
@@ -91,7 +99,8 @@ class JobManager:
         self.tts_review_handler = tts_review_handler
 
     def run(self, options: RunOptions, *, stop_after: StageName | None = None) -> RunSummary:
-        options = replace(options, job_id=options.job_id or f"job_{uuid.uuid4().hex[:12]}")
+        label = options.video_title or options.input_path.stem
+        options = replace(options, job_id=options.job_id or generate_job_id(label))
         with job_lock(options.workspace_dir / options.job_id):
             return self._run(options, stop_after=stop_after)
 
@@ -123,21 +132,32 @@ class JobManager:
         input_path = options.input_path.expanduser().resolve()
         self._validate_input(input_path, config.input.allowed_extensions, config.input.max_file_size_mb)
 
-        job_id = options.job_id or f"job_{uuid.uuid4().hex[:12]}"
+        job_id = options.job_id or generate_job_id(options.video_title or input_path.stem)
         paths = WorkspacePaths.create(options.workspace_dir, job_id)
-        video_title = str(options.video_title).strip() if options.video_title else None
-        if not video_title and paths.job_state_file.exists():
+        existing_meta = JobMetadata()
+        if paths.job_state_file.exists():
             try:
-                existing = read_json(paths.job_state_file)
-                if isinstance(existing, dict) and existing.get("video_title"):
-                    video_title = str(existing["video_title"]).strip() or None
-            except Exception:
+                loaded = read_json(paths.job_state_file)
+                if isinstance(loaded, dict):
+                    existing_meta = JobMetadata.from_dict(loaded)
+            except (OSError, ValueError):
                 pass
+        incoming_meta = JobMetadata.clean(
+            video_title=options.video_title,
+            title_source=options.title_source,
+            source_type=options.source_type,
+            source_url=options.source_url,
+            source_channel=options.source_channel,
+            youtube_id=options.youtube_id,
+            tags=options.tags,
+            notes=options.notes,
+        )
+        merged_meta = incoming_meta.merge_over(existing_meta, respect_user_edits=True)
         store = CheckpointStore.create(
             paths.job_state_file,
             job_id=job_id,
             input_file=Path("input") / input_path.name,
-            video_title=video_title,
+            metadata=merged_meta,
         )
         manifest = ArtifactManifest.create(job_id, paths.manifest_file)
         copied_input = paths.input_dir / input_path.name
@@ -697,7 +717,7 @@ class JobManager:
             },
         )
 
-    def _load_resolved_config(self, paths: WorkspacePaths):
+    def load_resolved_config(self, paths: WorkspacePaths):
         resolved_path = paths.root / "config.resolved.json"
         if not resolved_path.exists():
             return load_config(Path("config.example.yaml"))
@@ -723,6 +743,9 @@ class JobManager:
         domain = str(resolved.get("domain", config.project.domain))
         domain_profile = str(resolved.get("domain_profile", config.project.domain_profile))
         return replace(config, project=replace(config.project, domain=domain, domain_profile=domain_profile))
+
+    def _load_resolved_config(self, paths: WorkspacePaths):
+        return self.load_resolved_config(paths)
 
     def _persist_resolved_snapshot_if_missing(self, paths: WorkspacePaths, config) -> None:
         resolved_path = paths.root / "config.resolved.json"

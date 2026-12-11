@@ -16,9 +16,11 @@ from pathlib import Path
 from dubber.asr.timestamps import NormalizedASRTimestamps, TimestampUnit, normalize_asr_timestamps
 from dubber.asr.word_chunk_payloads import build_asr_word_chunk_payloads
 from dubber.audio.vad import VadConfig as AudioVadConfig, detect_segments
-from dubber.core.enums import JobStatus, LLMRole, StageName, StageStatus, TranslationMode
+from dubber.core.enums import JobStatus, JobTitleSource, LLMRole, StageName, StageStatus, TranslationMode
 from dubber.core.concurrency import TaskCompletion, run_bounded
 from dubber.core.io import read_json, write_json_atomic
+from dubber.core.job_index import load_or_refresh_search_index
+from dubber.core.job_metadata import is_generic_video_name, sync_job_title_file
 from dubber.domain.profiles import (
     DomainProfile,
     ProtectedSpan,
@@ -41,6 +43,7 @@ from dubber.llm.payloads import (
 from dubber.llm.request_executor import LLMRequestBudgetError
 from dubber.llm.schema import schema_errors
 from dubber.orchestrator.stage_artifacts import StageArtifacts
+from dubber.pipeline.job_summary import generate_llm_job_summary
 from dubber.pipeline.stage_context import StageContext
 from dubber.providers.factory import llm_for_role
 from dubber.providers.llm_openai_compatible import LLMStructuredOutputError
@@ -735,6 +738,13 @@ def _source_normalization_suggestions(ctx: StageContext, segments: list[dict[str
     return suggestions
 
 
+def _refresh_search_index_best_effort(job_dir: Path) -> None:
+    try:
+        load_or_refresh_search_index(job_dir, write_disk=True)
+    except Exception as exc:
+        logger.debug("search index refresh skipped: %s", exc)
+
+
 def run_job_init(ctx: StageContext, copied_input: Path) -> None:
     logger.info("stage job_init started input=%s", copied_input)
     ctx.store.mark_stage(StageName.JOB_INIT, StageStatus.RUNNING)
@@ -743,6 +753,14 @@ def run_job_init(ctx: StageContext, copied_input: Path) -> None:
     probe_data = ctx.ffmpeg.probe(copied_input)
     if ctx.store.state.video_title:
         probe_data["video_title"] = ctx.store.state.video_title
+    if ctx.store.state.source_type:
+        probe_data["source_type"] = ctx.store.state.source_type
+    if ctx.store.state.source_channel:
+        probe_data["source_channel"] = ctx.store.state.source_channel
+    if ctx.store.state.source_url:
+        probe_data["source_url"] = ctx.store.state.source_url
+    if ctx.store.state.youtube_id:
+        probe_data["youtube_id"] = ctx.store.state.youtube_id
     write_json_atomic(metadata_path, probe_data)
     StageArtifacts(ctx.paths, ctx.store, ctx.manifest).publish_file(
         stage=StageName.JOB_INIT,
@@ -1073,6 +1091,7 @@ def run_asr(ctx: StageContext) -> None:
         done=len(segments),
         total=len(segments),
     )
+    _refresh_search_index_best_effort(ctx.paths.root)
 
 
 def run_glossary(ctx: StageContext, *, glossary_review: bool) -> bool:
@@ -1288,6 +1307,34 @@ def run_glossary(ctx: StageContext, *, glossary_review: bool) -> bool:
             "terms": terms,
         },
     )
+    if ctx.provider_mode == "openai_compatible" and ctx.config.translation.auto_job_summary:
+        try:
+            summary_payload = generate_llm_job_summary(
+                ctx.paths.root,
+                ctx.require_llm_executor(),
+                domain=domain,
+                video_title=ctx.store.state.video_title,
+            )
+            metadata_updates: dict[str, object] = {
+                "auto_title_vi": summary_payload.get("auto_title_vi"),
+                "content_summary": summary_payload.get("content_summary"),
+                "keywords": summary_payload.get("keywords"),
+            }
+            auto_vi = summary_payload.get("auto_title_vi")
+            current_name = ctx.store.state.video_title or Path(ctx.store.state.input_file).name
+            if (
+                auto_vi
+                and ctx.store.state.title_source != JobTitleSource.USER.value
+                and is_generic_video_name(current_name)
+            ):
+                metadata_updates["video_title"] = auto_vi
+                metadata_updates["title_source"] = JobTitleSource.AUTO.value
+                sync_job_title_file(ctx.paths.root, str(auto_vi))
+            ctx.store.update_metadata(**metadata_updates)
+            ctx.store.save()
+        except Exception as exc:
+            logger.warning("auto job summary failed (non-fatal): %s", exc)
+    _refresh_search_index_best_effort(ctx.paths.root)
     if glossary_review:
         publisher.publish_file(
             stage=StageName.GLOSSARY,
@@ -2154,6 +2201,7 @@ def run_translation(ctx: StageContext, *, total_duration_ms: int | None = None) 
         version=2,
         schema_version="2.0",
     )
+    _refresh_search_index_best_effort(ctx.paths.root)
     if review_items:
         publisher.publish_json(
             stage=StageName.TRANSLATION,

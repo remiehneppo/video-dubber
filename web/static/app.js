@@ -14,7 +14,10 @@ const EXTRA_STAGE_ROLE_SPECS = [
   ["tts_semantic_gate", "Model kiểm duyệt rút gọn (tts_semantic_gate)"],
   ["source_normalization", "Model chuẩn hóa nguồn (source_normalization)"],
 ];
-Object.assign(state, {route: "", epoch: 0, dirty: false, busy: false, queued: new Map(), reviewJob: null, reviewBaseline: null, cueDrafts: new Map()});
+Object.assign(state, {
+  route: "", epoch: 0, dirty: false, busy: false, queued: new Map(), reviewJob: null, reviewBaseline: null, cueDrafts: new Map(),
+  searchQuery: "", sourceFilter: "", searchEpoch: 0, searchTimer: null, searchResults: null,
+});
 const labels = {
   paused: "Đã tạm dừng", pause_requested: "Đang tạm dừng", pending: "Đang chờ", running: "Đang chạy", waiting_review: "Cần duyệt",
   completed: "Hoàn tất", failed: "Thất bại", partial_failed: "Lỗi một phần", interrupted: "Bị gián đoạn"
@@ -83,9 +86,65 @@ async function route() {
 }
 function openJob(jobId, review = false) { navigate(`#jobs/${encodeURIComponent(jobId)}${review ? "/review" : ""}`); }
 
+function normalizeSearchText(value) {
+  return String(value ?? "")
+    .toLowerCase()
+    .replace(/đ/g, "d")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[,.;:!?()[\]{}"'`~|/\\—–_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function tokenizeSearchQuery(query) {
+  const normalized = normalizeSearchText(query);
+  if (!normalized) return [];
+  return [...new Set(normalized.split(" ").filter(Boolean))];
+}
+
 function bindFilters() {
-  document.getElementById("job-search").addEventListener("input", renderJobs);
+  document.getElementById("job-search").addEventListener("input", (event) => {
+    state.searchQuery = event.target.value.trim();
+    state.searchResults = null;
+    renderJobs();
+    window.clearTimeout(state.searchTimer);
+    if (!state.searchQuery) {
+      state.searchEpoch++;
+      return;
+    }
+    state.searchTimer = window.setTimeout(fetchSearchedJobs, 250);
+  });
+  document.getElementById("source-filter").addEventListener("change", (event) => {
+    state.sourceFilter = event.target.value;
+    state.searchResults = null;
+    renderJobs();
+    if (state.searchQuery) fetchSearchedJobs();
+  });
   document.getElementById("status-filter").addEventListener("change", renderJobs);
+}
+
+async function fetchSearchedJobs() {
+  const query = state.searchQuery;
+  if (!query) {
+    state.searchResults = null;
+    renderJobs();
+    return;
+  }
+  const reqEpoch = ++state.searchEpoch;
+  const params = new URLSearchParams({ q: query });
+  if (state.sourceFilter) params.set("source_type", state.sourceFilter);
+  try {
+    const data = await api(`/api/jobs?${params}`);
+    if (reqEpoch !== state.searchEpoch || state.searchQuery !== query) return;
+    state.searchResults = data.jobs || [];
+    renderJobs();
+  } catch (error) {
+    if (reqEpoch === state.searchEpoch) {
+      state.searchResults = null;
+      renderJobs();
+    }
+  }
 }
 
 function bindUpload() {
@@ -322,6 +381,14 @@ async function submitJob(event) {
   const glossaryReview = document.getElementById("glossary-review").checked;
   const domain = document.getElementById("domain").value.trim();
   const profile = document.getElementById("domain-profile").value.trim();
+  const jobTitle = document.getElementById("job-title").value.trim();
+  const jobTags = document.getElementById("job-tags").value
+    .split(/[,;\n]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const jobMetaPayload = {};
+  if (jobTitle) jobMetaPayload.title = jobTitle;
+  if (jobTags.length) jobMetaPayload.tags = jobTags;
   const providerSelection = Object.fromEntries(PROVIDER_FIELDS.map(name => [name, document.getElementById(name.replace("_", "-")).value.trim() || null]));
   const stageModels = {};
   document.querySelectorAll("[data-stage-role]").forEach((input) => {
@@ -343,6 +410,7 @@ async function submitJob(event) {
         body: JSON.stringify({
           url: videoUrl, provider_mode: providerMode, domain: domain || null,
           domain_profile: profile || null, glossary_review: glossaryReview,
+          ...jobMetaPayload,
           ...providerSelection,
         }),
       });
@@ -357,6 +425,7 @@ async function submitJob(event) {
           domain: domain || null,
           domain_profile: profile || null,
           glossary_review: glossaryReview,
+          ...jobMetaPayload,
           ...providerSelection,
         }),
       });
@@ -368,6 +437,8 @@ async function submitJob(event) {
       });
       if (domain) params.set("domain", domain);
       if (profile) params.set("domain_profile", profile);
+      if (jobTitle) params.set("title", jobTitle);
+      if (jobTags.length) params.set("tags", jobTags.join(","));
       for (const [name, value] of Object.entries(providerSelection)) {
         if (!value) continue;
         params.set(name, name === "stage_models" ? JSON.stringify(value) : value);
@@ -417,7 +488,8 @@ async function refreshAll() {
       if (queued && (job.status === "running" || job.status === "completed" || job.updated_at !== queued)) state.queued.delete(job.job_id);
     }
     configureSources();
-    renderJobs();
+    if (state.searchQuery) await fetchSearchedJobs();
+    else renderJobs();
     renderStats();
     const batchSignature = JSON.stringify(state.batches);
     if (state.batchSignature !== batchSignature) { state.batchSignature = batchSignature; renderBatches(); }
@@ -444,19 +516,67 @@ function renderStats() {
   document.getElementById("nav-review-count").textContent = count("waiting_review");
 }
 
+function sourceBadgeText(job) {
+  if (job.source_type === "youtube") {
+    return job.source_channel ? `YouTube · ${job.source_channel}` : "YouTube";
+  }
+  if (job.source_type === "upload") return "Tải lên";
+  if (job.source_type === "host") return "Máy chủ";
+  return "";
+}
+
 function renderJobs() {
-  const query = document.getElementById("job-search").value.trim().toLowerCase();
+  const query = document.getElementById("job-search").value.trim();
+  const tokens = tokenizeSearchQuery(query);
+  const sourceType = document.getElementById("source-filter")?.value || "";
   const status = document.getElementById("status-filter").value;
-  const jobs = state.jobs
-    .filter((job) => !query || job.job_id.toLowerCase().includes(query) || String(job.video_name || "").toLowerCase().includes(query) || String(job.current_stage || "").includes(query))
-    .filter((job) => !status || (job.interrupted_recoverable ? "interrupted" : job.status) === status)
-    .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+  const usingServerResults = Boolean(query && Array.isArray(state.searchResults));
+  const pool = usingServerResults ? state.searchResults : state.jobs;
+
+  let jobs = pool
+    .filter((job) => !sourceType || job.source_type === sourceType)
+    .filter((job) => !status || (job.interrupted_recoverable ? "interrupted" : job.status) === status);
+
+  if (!usingServerResults && tokens.length) {
+    jobs = jobs.filter((job) => {
+      const hay = normalizeSearchText([
+        job.job_id,
+        job.video_name,
+        job.auto_title_vi,
+        job.content_summary,
+        job.source_channel,
+        job.youtube_id,
+        job.domain,
+        ...(job.tags || []),
+        ...(job.keywords || []),
+        job.current_stage,
+      ].join(" "));
+      return tokens.every((token) => hay.includes(token));
+    });
+  }
+  if (!usingServerResults) {
+    jobs = [...jobs].sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+  }
+
   const body = document.getElementById("jobs-body");
   body.innerHTML = jobs.map((job) => {
     const displayStatus = job.interrupted_recoverable ? "interrupted" : job.status;
     const statusClass = job.interrupted_recoverable ? "failed" : safeClass(job.status);
+    const subtitle = job.auto_title_vi && job.auto_title_vi !== job.video_name
+      ? job.auto_title_vi
+      : (job.content_summary ? (job.content_summary.length > 110 ? `${job.content_summary.slice(0, 107)}...` : job.content_summary) : "");
+    const sourceText = sourceBadgeText(job);
+    const chips = [
+      sourceText ? `<span class="meta-chip${job.source_type === "youtube" ? " youtube" : ""}">${escapeHtml(sourceText)}</span>` : "",
+      job.domain && job.domain !== "generic" ? `<span class="meta-chip">${escapeHtml(job.domain)}</span>` : "",
+      ...(job.tags || []).slice(0, 3).map((tag) => `<span class="meta-chip tag">#${escapeHtml(tag)}</span>`),
+      job.batch_id ? `<span class="meta-chip">${escapeHtml(job.batch_id)}</span>` : "",
+    ].filter(Boolean).join("");
+    const snippetHtml = job.match_snippet
+      ? `<div class="match-snippet"><span>${escapeHtml(job.match_source || "Khớp")}</span> ${escapeHtml(job.match_snippet)}</div>`
+      : "";
     return `<tr data-job="${escapeHtml(job.job_id)}">
-      <td><div class="job-id"><strong>${escapeHtml(job.video_name || "Video chưa xác định")}</strong><small>${escapeHtml(job.job_id)}${job.batch_id ? ` · ${escapeHtml(job.batch_id)}` : ""}</small></div></td>
+      <td><div class="job-id"><strong>${escapeHtml(job.video_name || "Video chưa xác định")}</strong>${subtitle ? `<div class="job-subtitle">${escapeHtml(subtitle)}</div>` : ""}<div class="job-meta-chips">${chips}<small>${escapeHtml(job.job_id)}</small></div>${snippetHtml}</div></td>
       <td><span class="badge ${statusClass}">${labels[displayStatus] || displayStatus}</span></td>
       <td><span class="stage-name">${formatStage(job.current_stage)}</span></td>
       <td><div class="progress"><div class="progress-track"><div class="progress-fill" style="width:${Number(job.progress || 0)}%"></div></div><small>${job.completed_stages || 0}/${job.total_stages || 8} bước hoàn tất</small></div></td>
@@ -466,6 +586,140 @@ function renderJobs() {
   }).join("");
   body.querySelectorAll("tr").forEach((row) => row.addEventListener("click", () => openJob(row.dataset.job, state.jobs.find(j => j.job_id === row.dataset.job)?.status === "waiting_review")));
   document.getElementById("jobs-empty").hidden = jobs.length > 0;
+}
+
+function renderJobHeading(job) {
+  const jobId = job.job_id;
+  const heading = document.getElementById("job-heading");
+  if (!heading) return;
+  const sourceText = sourceBadgeText(job);
+  const safeYoutubeUrl = job.source_url && /^https?:\/\//i.test(job.source_url) ? job.source_url : "";
+  const chips = [
+    sourceText ? `<span class="meta-chip${job.source_type === "youtube" ? " youtube" : ""}">${escapeHtml(sourceText)}</span>` : "",
+    job.domain && job.domain !== "generic" ? `<span class="meta-chip">${escapeHtml(job.domain)}</span>` : "",
+    ...(job.tags || []).map((tag) => `<span class="meta-chip tag">#${escapeHtml(tag)}</span>`),
+  ].filter(Boolean).join("");
+  const summaryHtml = (job.auto_title_vi || job.content_summary || (job.keywords || []).length)
+    ? `<div class="summary-card">
+        ${job.auto_title_vi ? `<div class="summary-title"><strong>Gợi ý tiếng Việt:</strong> ${escapeHtml(job.auto_title_vi)}${job.auto_title_vi !== job.video_name ? ` <button type="button" class="button small" id="apply-auto-title">Dùng làm tên công việc</button>` : ""}</div>` : ""}
+        ${job.content_summary ? `<p class="summary-text">${escapeHtml(job.content_summary)}</p>` : ""}
+        ${(job.keywords || []).length ? `<div class="summary-keywords">${job.keywords.map((kw) => `<span class="meta-chip">${escapeHtml(kw)}</span>`).join("")}</div>` : ""}
+      </div>`
+    : "";
+  heading.innerHTML = `<div class="detail-head">
+    <div class="detail-head-top">
+      <div>
+        <p class="eyebrow">Công việc</p>
+        <h2>${escapeHtml(job.video_name || jobId)}</h2>
+        <p class="detail-job-id">${escapeHtml(jobId)}${safeYoutubeUrl ? ` · <a href="${escapeHtml(safeYoutubeUrl)}" target="_blank" rel="noopener noreferrer">Mở YouTube ↗</a>` : ""}</p>
+      </div>
+      <div class="detail-actions">
+        <span class="badge ${safeClass(job.interrupted_recoverable ? "failed" : job.status)}">${labels[job.interrupted_recoverable ? "interrupted" : job.status] || escapeHtml(job.status)}</span>
+        <button type="button" class="button" id="edit-metadata-btn">Sửa tên / thẻ</button>
+        <button type="button" class="button" id="suggest-metadata-btn">Gợi ý tên &amp; tóm tắt</button>
+      </div>
+    </div>
+    ${chips ? `<div class="detail-meta-bar">${chips}</div>` : ""}
+    ${job.notes ? `<p class="detail-notes"><strong>Ghi chú:</strong> ${escapeHtml(job.notes)}</p>` : ""}
+    ${summaryHtml}
+    <form id="metadata-editor-form" class="metadata-editor" hidden>
+      <div class="form-grid">
+        <label class="field"><span>Tên công việc</span><input id="meta-edit-title" maxlength="500" value="${escapeHtml(job.video_name || "")}"></label>
+        <label class="field"><span>Thẻ gắn nhãn (cách nhau bởi dấu phẩy)</span><input id="meta-edit-tags" maxlength="400" value="${escapeHtml((job.tags || []).join(", "))}"></label>
+      </div>
+      <label class="field"><span>Ghi chú</span><textarea id="meta-edit-notes" rows="2" maxlength="1000">${escapeHtml(job.notes || "")}</textarea></label>
+      <div class="metadata-editor-actions">
+        <button type="button" class="button" id="cancel-metadata-btn">Hủy</button>
+        <button type="submit" class="button primary" id="save-metadata-btn">Lưu thông tin</button>
+      </div>
+    </form>
+  </div>`;
+
+  const initialTitle = String(job.video_name || "").trim();
+  const editorForm = document.getElementById("metadata-editor-form");
+  document.getElementById("edit-metadata-btn")?.addEventListener("click", () => {
+    editorForm.hidden = !editorForm.hidden;
+    if (!editorForm.hidden) document.getElementById("meta-edit-title")?.focus();
+  });
+  document.getElementById("cancel-metadata-btn")?.addEventListener("click", () => {
+    editorForm.hidden = true;
+  });
+  editorForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (state.busy) return;
+    state.busy = true;
+    const btn = document.getElementById("save-metadata-btn");
+    btn.disabled = true;
+    try {
+      const nextTitle = document.getElementById("meta-edit-title").value.trim();
+      const patchBody = {
+        tags: document.getElementById("meta-edit-tags").value.split(/[,;\n]+/).map((s) => s.trim()).filter(Boolean),
+        notes: document.getElementById("meta-edit-notes").value.trim() || null,
+      };
+      if (nextTitle !== initialTitle) {
+        patchBody.video_title = nextTitle || null;
+      }
+      const updated = await api(`/api/jobs/${encodeURIComponent(jobId)}/metadata`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(patchBody),
+      });
+      state.selectedJob = { ...job, ...updated };
+      editorForm.hidden = true;
+      toast("Đã cập nhật thông tin công việc.");
+      renderJobHeading(state.selectedJob);
+      await refreshAll();
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      state.busy = false;
+      btn.disabled = false;
+    }
+  });
+  document.getElementById("suggest-metadata-btn")?.addEventListener("click", async (event) => {
+    const btn = event.currentTarget;
+    if (state.busy) return;
+    state.busy = true;
+    btn.disabled = true;
+    try {
+      const res = await api(`/api/jobs/${encodeURIComponent(jobId)}/suggest-metadata`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ use_llm: true, apply_title: false }),
+      });
+      state.selectedJob = { ...job, ...res.job };
+      toast(res.mode === "llm" ? "Đã tạo gợi ý tên & tóm tắt bằng AI." : "Đã tạo tóm tắt nhanh từ nội dung.");
+      renderJobHeading(state.selectedJob);
+      await refreshAll();
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      state.busy = false;
+      btn.disabled = false;
+    }
+  });
+  document.getElementById("apply-auto-title")?.addEventListener("click", async (event) => {
+    const btn = event.currentTarget;
+    if (state.busy || !job.auto_title_vi) return;
+    state.busy = true;
+    btn.disabled = true;
+    try {
+      const updated = await api(`/api/jobs/${encodeURIComponent(jobId)}/metadata`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ video_title: job.auto_title_vi }),
+      });
+      state.selectedJob = { ...job, ...updated };
+      toast("Đã áp dụng tiêu đề tiếng Việt.");
+      renderJobHeading(state.selectedJob);
+      await refreshAll();
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      state.busy = false;
+      btn.disabled = false;
+    }
+  });
 }
 
 async function loadJob(jobId, review = false, polling = false) {
@@ -480,7 +734,11 @@ async function loadJob(jobId, review = false, polling = false) {
     container.innerHTML = `<div id="job-heading"></div><div class="job-layout"><aside class="panel job-progress"><h3>Tiến trình xử lý</h3><p id="step-count"></p><details><summary>Xem từng bước xử lý</summary><div id="stage-list"></div></details></aside><div class="job-workspace"><div id="job-action" class="panel"></div><div id="job-output" class="panel"></div></div></div>`;
   }
   const completed = Object.keys(STAGES).filter(name => job.stages?.[name]?.status === "completed").length;
-  document.getElementById("job-heading").innerHTML = `<div class="detail-head"><p class="eyebrow">Công việc</p><h2>${escapeHtml(job.video_name || jobId)}</h2><p class="detail-job-id">${escapeHtml(jobId)}</p><span class="badge ${safeClass(job.interrupted_recoverable ? "failed" : job.status)}">${labels[job.interrupted_recoverable ? "interrupted" : job.status] || escapeHtml(job.status)}</span></div>`;
+  const existingEditor = document.getElementById("metadata-editor-form");
+  const isEditingMeta = Boolean(polling && existingEditor && !existingEditor.hidden);
+  if (!isEditingMeta) {
+    renderJobHeading(job);
+  }
   document.getElementById("step-count").textContent = `${completed}/8 bước hoàn tất · không phải ước tính thời gian`;
   document.getElementById("stage-list").innerHTML = Object.entries(STAGES).map(([name, label], index) => {
     const stage = job.stages?.[name] || {};

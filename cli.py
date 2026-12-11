@@ -8,10 +8,14 @@ import os
 from pathlib import Path
 from typing import Sequence
 
-from dubber.core.enums import JobStatus, StageName
+from dubber.core.enums import JobSourceType, JobStatus, JobTitleSource, StageName
 from dubber.core.io import read_json, write_json_atomic
+from dubber.core.job_control import JobBusy, job_lock
+from dubber.core.job_index import load_or_refresh_search_index, match_job_index
+from dubber.core.job_metadata import sanitize_job_title, sanitize_notes, sanitize_tags, sync_job_title_file
 from dubber.core.models import LLM_STAGE_ROLES
 from dubber.orchestrator.artifact_manifest import ArtifactManifest
+from dubber.orchestrator.checkpoint_store import CheckpointStore
 from dubber.pipeline.job_manager import BatchManager, BatchOptions, JobManager, RunOptions
 from dubber.pipeline.review_session import TerminalReviewSession, _chronological_review_cues
 from dubber.tts.interactive_review import TerminalTTSReviewHandler
@@ -52,6 +56,8 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--crash-after-segments", type=int)
     run_parser.add_argument("--translation-model", help="Override model for the translation LLM role")
     run_parser.add_argument("--semantic-gate-model", help="Override model for the semantic_gate LLM role")
+    run_parser.add_argument("--title", help="Optional display title for the session")
+    run_parser.add_argument("--tag", action="append", default=[], help="Optional tag for the session (repeatable)")
     run_parser.add_argument(
         "--stage-model",
         action="append",
@@ -81,7 +87,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     jobs_parser = subparsers.add_parser("jobs")
     jobs_parser.add_argument("--workspace", default="workspace")
+    jobs_parser.add_argument("--search", "-q", help="Search jobs by title, channel, tag, glossary, transcript, or translation")
+    jobs_parser.add_argument("--verbose", "-v", action="store_true", help="Print video names and status alongside job IDs")
     jobs_parser.set_defaults(handler=cmd_jobs)
+
+    rename_parser = subparsers.add_parser("rename")
+    rename_parser.add_argument("--job", required=True)
+    rename_parser.add_argument("--workspace", default="workspace")
+    rename_parser.add_argument("--title", help="New session display title")
+    rename_parser.add_argument("--tag", action="append", dest="tags", help="Replace session tags (repeatable)")
+    rename_parser.add_argument("--notes", help="Session notes")
+    rename_parser.set_defaults(handler=cmd_rename)
 
     workspace_status_parser = subparsers.add_parser("workspace-status")
     workspace_status_parser.add_argument("workspace")
@@ -212,6 +228,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                 review_workflow=bool(getattr(args, "review_workflow", False)),
                 crash_stage=args.crash_stage,
                 crash_after_segments=args.crash_after_segments,
+                video_title=sanitize_job_title(getattr(args, "title", None)),
+                title_source=JobTitleSource.USER.value if getattr(args, "title", None) else JobTitleSource.CLI.value,
+                source_type=JobSourceType.CLI.value,
+                tags=sanitize_tags(getattr(args, "tag", None)),
                 stage_model_overrides=stage_model_overrides,
             )
         )
@@ -387,9 +407,85 @@ def cmd_jobs(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace)
     if not workspace.exists():
         return 0
-    for job_state in sorted(workspace.glob("*/job_state.json")):
-        print(job_state.parent.name)
+    query = str(getattr(args, "search", None) or "").strip()
+    verbose = bool(getattr(args, "verbose", False))
+    if not query and not verbose:
+        for job_state in sorted(workspace.glob("*/job_state.json")):
+            print(job_state.parent.name)
+        return 0
+
+    state_paths = sorted(
+        list(workspace.glob("*/job_state.json")) + list(workspace.glob("batch_*/jobs/*/job_state.json"))
+    )
+    rows: list[tuple[int, str, str]] = []
+    for state_path in state_paths:
+        job_dir = state_path.parent
+        state = read_json(state_path)
+        if not isinstance(state, dict):
+            continue
+        job_id = str(state.get("job_id") or job_dir.name)
+        title = str(state.get("video_title") or "").strip()
+        video = title or _video_name(state.get("input_file"))
+        channel = str(state.get("source_channel") or "").strip()
+        updated_at = str(state.get("updated_at") or "")
+        if query:
+            index_doc = load_or_refresh_search_index(
+                job_dir,
+                video_name=video,
+                state=state,
+                write_disk=(job_dir / "artifacts").is_dir(),
+            )
+            matched = match_job_index(index_doc, query)
+            if matched is None:
+                continue
+            rows.append((matched.score, updated_at, f"{job_id} | {video} | {matched.match_source}: {matched.match_snippet}"))
+        else:
+            status = str(state.get("status") or "unknown")
+            channel_part = f" [{channel}]" if channel else ""
+            rows.append((0, updated_at, f"{job_id} | {video}{channel_part} | {status}"))
+
+    if query:
+        rows.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    for _, _, line in rows:
+        print(line)
     return 0
+
+
+def cmd_rename(args: argparse.Namespace) -> int:
+    job_dir = _resolve_existing_job_dir(args.workspace, args.job)
+    state_path = job_dir / "job_state.json"
+    if not state_path.exists():
+        print(f"job_state.json missing for job {args.job}")
+        return 1
+    if args.title is None and args.tags is None and args.notes is None:
+        print("rename failed: specify at least one of --title, --tag, or --notes")
+        return 1
+    try:
+        with job_lock(job_dir):
+            store = CheckpointStore.load(state_path)
+            updates: dict[str, object] = {}
+            if args.title is not None:
+                cleaned_title = sanitize_job_title(args.title)
+                updates["video_title"] = cleaned_title
+                updates["title_source"] = JobTitleSource.USER.value if cleaned_title else None
+                sync_job_title_file(job_dir, cleaned_title)
+            if args.tags is not None:
+                updates["tags"] = sanitize_tags(args.tags)
+            if args.notes is not None:
+                updates["notes"] = sanitize_notes(args.notes)
+            store.update_metadata(**updates)
+            store.save()
+            load_or_refresh_search_index(job_dir, write_disk=(job_dir / "artifacts").is_dir())
+            print(json.dumps({
+                "job_id": store.state.job_id,
+                "video_title": store.state.video_title,
+                "tags": list(store.state.tags),
+                "notes": store.state.notes,
+            }, ensure_ascii=False, sort_keys=True))
+            return 0
+    except JobBusy:
+        print("rename failed: job is currently running or locked")
+        return 1
 
 
 def cmd_workspace_status(args: argparse.Namespace) -> int:
@@ -465,7 +561,10 @@ def _format_batch_status_entry(workspace: Path, entry: dict[str, object]) -> lis
         state_path = root / "jobs" / job_id / "job_state.json"
         job_state = read_json(state_path) if state_path.exists() else {}
         title = str(item.get("video_title") or (job_state.get("video_title") if isinstance(job_state, dict) else None) or "").strip()
+        channel = str(item.get("source_channel") or (job_state.get("source_channel") if isinstance(job_state, dict) else None) or "").strip()
         video = title or _video_name(item.get("input_name") or item.get("input_file") or job_state.get("input_file"))
+        if channel:
+            video = f"{video} [{channel}]"
         status = str(item.get("status") or job_state.get("status") or "unknown")
         progress = _job_progress(job_state) if isinstance(job_state, dict) and job_state else "-"
         error = (
@@ -485,11 +584,15 @@ def _format_job_status_entry(workspace: Path, entry: dict[str, object]) -> list[
     job_id = str(state.get("job_id") or root.name)
     status = str(state.get("status", "unknown"))
     title = str(state.get("video_title") or "").strip()
+    channel = str(state.get("source_channel") or "").strip()
+    video = title or _video_name(state.get("input_file"))
+    if channel:
+        video = f"{video} [{channel}]"
     lines = [
         "Jobs:",
         _format_status_row(
             job_id,
-            title or _video_name(state.get("input_file")),
+            video,
             status,
             _job_progress(state),
             str(state.get("last_error") or ""),
@@ -632,6 +735,17 @@ def _review_batch_jobs(workspace: Path, batch_id: str, job_ids: list[str] | None
 
 def _job_dir(workspace: str | Path, job_id: str) -> Path:
     return Path(workspace) / job_id
+
+
+def _resolve_existing_job_dir(workspace: str | Path, job_id: str) -> Path:
+    root = Path(workspace)
+    direct = root / job_id
+    if (direct / "job_state.json").exists():
+        return direct
+    matches = sorted(root.glob(f"batch_*/jobs/{job_id}"))
+    if matches:
+        return matches[0]
+    return direct
 
 
 if __name__ == "__main__":

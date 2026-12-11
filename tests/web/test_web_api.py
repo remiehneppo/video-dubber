@@ -911,3 +911,227 @@ def test_web_api_accepts_duplicate_glossary_term_ids_in_draft_order(tmp_path: Pa
     assert [term["term_id"] for term in locked] == ["term_0001", "term_0001"]
     assert locked[0]["vietnamese"] == "hoạch định"
     assert locked[1]["original"] == "rollout"
+
+
+def test_web_api_upload_uses_clean_title_and_slugged_job_id(tmp_path: Path, monkeypatch) -> None:
+    workspace = tmp_path / "workspace"
+    monkeypatch.setattr(web_app, "_run_uploaded_job", lambda *args, **kwargs: None)
+    client = TestClient(create_app(workspace))
+
+    response = client.post(
+        "/api/jobs?filename=Linear%20Algebra%20Part%201.mp4&tags=toan,dai%20so",
+        content=b"video-bytes",
+        headers={"content-type": "video/mp4"},
+    )
+    assert response.status_code == 202
+    payload = response.json()
+    job_id = payload["job_id"]
+    assert "_linear-algebra-part-1_" in job_id
+    assert payload["video_name"] == "Linear Algebra Part 1.mp4"
+
+    detail = client.get(f"/api/jobs/{job_id}").json()
+    assert detail["video_name"] == "Linear Algebra Part 1.mp4"
+    assert detail["source_type"] == "upload"
+    assert detail["tags"] == ["toan", "dai so"]
+
+
+def test_web_api_patch_metadata_and_content_search(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    from dubber.core.paths import WorkspacePaths
+    from dubber.orchestrator.checkpoint_store import CheckpointStore
+
+    p1 = WorkspacePaths.create(workspace, "job_yt_math")
+    s1 = CheckpointStore.create(
+        p1.job_state_file,
+        job_id="job_yt_math",
+        input_file=Path("input/youtube_BaW_jenozKc.mp4"),
+        video_title="Essence of Calculus",
+        source_type="youtube",
+        source_channel="3Blue1Brown",
+        youtube_id="BaW_jenozKc",
+    )
+    s1.mark_job(JobStatus.COMPLETED)
+    s1.save()
+    (p1.artifact_path("dubbing_cues.v3.json")).write_text(json.dumps({
+        "schema_version": "3.0",
+        "cues": [{
+            "cue_id": "cue_1",
+            "start_ms": 72_000,
+            "end_ms": 76_000,
+            "source_text": "What is an integral in calculus?",
+            "display_text": "Tích phân là diện tích dưới đường cong.",
+            "spoken_text": "Tích phân là diện tích dưới đường cong.",
+        }],
+    }), encoding="utf-8")
+
+    p2 = WorkspacePaths.create(workspace, "job_host_ai")
+    s2 = CheckpointStore.create(
+        p2.job_state_file,
+        job_id="job_host_ai",
+        input_file=Path("input/attention.mp4"),
+        video_title="Attention Is All You Need",
+        source_type="host",
+    )
+    s2.mark_job(JobStatus.COMPLETED)
+    s2.save()
+    (p2.artifact_path("glossary.locked.json")).write_text(json.dumps({
+        "schema_version": "1.0",
+        "domain": "ai",
+        "status": "locked",
+        "terms": [{"term_id": "t1", "original": "self-attention", "vietnamese": "tự chú ý"}],
+    }), encoding="utf-8")
+
+    client = TestClient(create_app(workspace))
+
+    # Diacritic-insensitive search matching Vietnamese translation cue
+    res_content = client.get("/api/jobs", params={"q": "duong cong"}).json()["jobs"]
+    assert [item["job_id"] for item in res_content] == ["job_yt_math"]
+    assert res_content[0]["match_source"] == "Bản dịch 01:12"
+    assert "đường cong" in res_content[0]["match_snippet"]
+
+    # Glossary search
+    res_glossary = client.get("/api/jobs", params={"q": "tu chu y"}).json()["jobs"]
+    assert [item["job_id"] for item in res_glossary] == ["job_host_ai"]
+    assert res_glossary[0]["match_source"] == "Thuật ngữ"
+
+    # Source filter
+    res_yt = client.get("/api/jobs", params={"source_type": "youtube"}).json()["jobs"]
+    assert [item["job_id"] for item in res_yt] == ["job_yt_math"]
+
+    # Patch metadata (rename + tags + notes)
+    patched = client.patch("/api/jobs/job_yt_math/metadata", json={
+        "video_title": "Bản chất của Giải tích",
+        "tags": ["giải tích", "3b1b"],
+        "notes": "Tập 1 trong chuỗi video",
+    })
+    assert patched.status_code == 200
+    assert patched.json()["video_name"] == "Bản chất của Giải tích"
+    assert patched.json()["tags"] == ["giải tích", "3b1b"]
+    assert (p1.root / "video_title.txt").read_text(encoding="utf-8") == "Bản chất của Giải tích"
+
+    # Search immediately reflects new title without diacritics
+    res_renamed = client.get("/api/jobs", params={"q": "ban chat giai tich"}).json()["jobs"]
+    assert [item["job_id"] for item in res_renamed] == ["job_yt_math"]
+    assert res_renamed[0]["match_source"] == "Tiêu đề"
+
+
+def test_web_api_suggest_metadata_heuristic_and_apply(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    from dubber.core.paths import WorkspacePaths
+    from dubber.orchestrator.checkpoint_store import CheckpointStore
+
+    paths = WorkspacePaths.create(workspace, "job_suggest")
+    store = CheckpointStore.create(
+        paths.job_state_file,
+        job_id="job_suggest",
+        input_file=Path("input/video1.mp4"),
+    )
+    store.mark_job(JobStatus.COMPLETED)
+    store.save()
+    (paths.artifact_path("dubbing_cues.v3.json")).write_text(json.dumps({
+        "schema_version": "3.0",
+        "cues": [{
+            "cue_id": "cue_1",
+            "start_ms": 0,
+            "end_ms": 4000,
+            "source_text": "Eigenvalues measure scaling along eigenvectors.",
+            "display_text": "Giá trị riêng đo hệ số co giãn dọc theo vectơ riêng.",
+            "spoken_text": "Giá trị riêng đo hệ số co giãn dọc theo vectơ riêng.",
+        }],
+    }), encoding="utf-8")
+
+    client = TestClient(create_app(workspace))
+    response = client.post("/api/jobs/job_suggest/suggest-metadata", json={"use_llm": False, "apply_title": True})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["mode"] == "heuristic"
+    assert data["suggestion"]["auto_title_vi"] == "Giá trị riêng đo hệ số co giãn dọc theo vectơ riêng."
+    assert data["job"]["video_name"] == "Giá trị riêng đo hệ số co giãn dọc theo vectơ riêng."
+    assert data["job"]["title_source"] == "auto"
+
+
+def test_web_api_lists_heuristic_summary_automatically_and_supports_llm_suggestion(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    from dubber.core.paths import WorkspacePaths
+    from dubber.orchestrator.checkpoint_store import CheckpointStore
+    from dubber.providers.factory import ProviderBundle
+
+    paths = WorkspacePaths.create(workspace, "job_auto_heuristic")
+    store = CheckpointStore.create(
+        paths.job_state_file,
+        job_id="job_auto_heuristic",
+        input_file=Path("input/youtube_BaW_jenozKc.mp4"),
+        video_title="Linear Algebra",
+        source_type="youtube",
+        youtube_id="BaW_jenozKc",
+    )
+    store.mark_job(JobStatus.COMPLETED)
+    store.save()
+    (paths.root / "config.resolved.json").write_text(
+        json.dumps({"provider_mode": "openai_compatible", "domain": "math"}),
+        encoding="utf-8",
+    )
+    (paths.artifact_path("glossary.locked.json")).write_text(
+        json.dumps({
+            "schema_version": "1.0",
+            "domain": "math",
+            "status": "locked",
+            "terms": [{"term_id": "t1", "original": "eigenvalue", "vietnamese": "giá trị riêng"}],
+        }),
+        encoding="utf-8",
+    )
+    (paths.artifact_path("dubbing_cues.v3.json")).write_text(
+        json.dumps({
+            "schema_version": "3.0",
+            "cues": [{
+                "cue_id": "cue_1",
+                "start_ms": 0,
+                "end_ms": 3000,
+                "source_text": "Eigenvalues stretch eigenvectors.",
+                "display_text": "Giá trị riêng làm co giãn vectơ riêng.",
+                "spoken_text": "Giá trị riêng làm co giãn vectơ riêng.",
+            }],
+        }),
+        encoding="utf-8",
+    )
+
+    client = TestClient(create_app(workspace))
+
+    # Zero-cost heuristic summary & keywords appear automatically without manual suggest call
+    listed = client.get("/api/jobs").json()["jobs"][0]
+    assert "Giá trị riêng làm co giãn vectơ riêng." in (listed["content_summary"] or "")
+    assert "giá trị riêng" in listed["keywords"]
+
+    # Patching only tags must NOT set title_source="user"
+    tag_patch = client.patch("/api/jobs/job_auto_heuristic/metadata", json={"tags": ["toán"]})
+    assert tag_patch.status_code == 200
+    assert tag_patch.json()["title_source"] is None
+
+    # Regression test for 2-arg llm_for_role(bundle, role) inside suggest-metadata LLM path
+    class FakeLLM:
+        model = "gpt-test"
+
+        async def complete_json(self, system_prompt: str, user_prompt: str, schema: dict) -> dict:
+            return {
+                "suggested_title_vi": "Đại số tuyến tính: Giá trị riêng",
+                "content_summary": "Video giải thích trực quan về giá trị riêng và vectơ riêng.",
+                "keywords": ["giá trị riêng", "vectơ riêng", "đại số"],
+            }
+
+    monkeypatch.setattr(
+        web_app,
+        "build_provider_bundle",
+        lambda config: ProviderBundle(asr=None, llm=FakeLLM(), tts=None),
+    )
+    llm_res = client.post("/api/jobs/job_auto_heuristic/suggest-metadata", json={"use_llm": True, "apply_title": False})
+    assert llm_res.status_code == 200
+    payload = llm_res.json()
+    assert payload["mode"] == "llm"
+    assert payload["suggestion"]["auto_title_vi"] == "Đại số tuyến tính: Giá trị riêng"
+    assert payload["job"]["video_name"] == "Linear Algebra"
+    assert payload["job"]["auto_title_vi"] == "Đại số tuyến tính: Giá trị riêng"
+
+

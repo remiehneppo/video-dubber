@@ -51,7 +51,8 @@
             <div class="panel-head">
               <div><h2>Danh sách công việc</h2><p>Theo dõi từng bước, duyệt nội dung và tải video đầu ra.</p></div>
               <div class="filters">
-                <label class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg><input id="job-search" aria-label="Tìm công việc" type="search" placeholder="Tìm video hoặc job..." autocomplete="off"></label>
+                <label class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg><input id="job-search" aria-label="Tìm công việc" type="search" placeholder="Tìm tên, kênh, tag, thuật ngữ hoặc nội dung..." autocomplete="off"></label>
+                <select id="source-filter" aria-label="Lọc nguồn video"><option value="">Mọi nguồn</option><option value="youtube">YouTube</option><option value="upload">Tải lên</option><option value="host">Trên máy chủ</option></select>
                 <select id="status-filter" aria-label="Lọc trạng thái"><option value="">Mọi trạng thái</option><option value="pending">Đang chờ</option><option value="interrupted">Bị gián đoạn</option><option value="running">Đang chạy</option><option value="pause_requested">Đang tạm dừng</option><option value="paused">Đã tạm dừng</option><option value="waiting_review">Cần duyệt</option><option value="completed">Hoàn tất</option><option value="failed">Thất bại</option></select>
               </div>
             </div>
@@ -91,6 +92,10 @@
               <span class="upload-icon"><svg viewBox="0 0 24 24"><path d="M12 16V4m0 0L7 9m5-5 5 5"/><path d="M5 14v5h14v-5"/></svg></span>
               <strong id="upload-title">Thả video vào đây</strong><span id="upload-subtitle">hoặc nhấp để chọn file từ máy</span>
             </label>
+            <div class="form-grid job-meta-inputs">
+              <label class="field"><span>Tên công việc (tùy chọn)</span><input id="job-title" maxlength="500" placeholder="Để trống để tự lấy tiêu đề YouTube hoặc tên file"></label>
+              <label class="field"><span>Thẻ gắn nhãn (tùy chọn)</span><input id="job-tags" maxlength="400" placeholder="vd: giải tích, chương 1 (cách nhau bởi dấu phẩy)"></label>
+            </div>
             <div class="divider"></div>
             <div class="step-label"><span>2</span><div><strong>Cấu hình pipeline</strong><small>Mock mode thử pipeline, không nhận dạng, dịch hay tạo giọng bằng provider.</small></div></div>
             <div class="form-grid">

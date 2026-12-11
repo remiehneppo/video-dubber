@@ -122,6 +122,9 @@ translation:
   context_overlap_words: 32
   # Số target segment tối đa mong muốn trong một request LLM.
   target_segment_count: 16
+  # true: tự động gọi LLM sinh tiêu đề tiếng Việt ngắn gọn, tóm tắt chủ đề và từ khóa
+  # tìm kiếm ngay sau stage glossary (best-effort, không làm fail pipeline nếu lỗi).
+  auto_job_summary: false
 
 source_normalization:
   # false: chỉ dùng deterministic regex/rules từ domain profile.

@@ -268,3 +268,142 @@ def test_hydrate_workspace_youtube_titles(tmp_path, monkeypatch):
     assert reloaded["video_title"] == "Hydrated Legacy Title"
     assert web_app._video_name(job_dir, reloaded) == "Hydrated Legacy Title"
 
+
+def test_fetch_youtube_metadata_captures_channel_from_oembed_and_ytdlp(monkeypatch):
+    class FakeResponse:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def read(self): return b'{"title": "Essence of Linear Algebra", "author_name": "3Blue1Brown"}'
+
+    monkeypatch.setattr(video_download, "urlopen", lambda req, timeout: FakeResponse())
+    meta = video_download.fetch_youtube_metadata(VIDEO_URL)
+    assert meta.title == "Essence of Linear Algebra"
+    assert meta.channel == "3Blue1Brown"
+
+    monkeypatch.setattr(video_download, "urlopen", lambda req, timeout: (_ for _ in ()).throw(OSError("offline")))
+    monkeypatch.setattr(
+        video_download.subprocess,
+        "run",
+        lambda cmd, **kwargs: SimpleNamespace(returncode=0, stdout="Fallback Title\tMIT OpenCourseWare\n", stderr=""),
+    )
+    fallback = video_download.fetch_youtube_metadata(VIDEO_URL)
+    assert fallback.title == "Fallback Title"
+    assert fallback.channel == "MIT OpenCourseWare"
+
+
+def test_url_job_preserves_custom_title_tags_and_slugged_job_id(tmp_path, monkeypatch):
+    source = tmp_path / "sample.mp4"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=15:d=2",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(source),
+    ], check=True)
+    workspace = tmp_path / "workspace"
+
+    def download(url, directory, max_bytes):
+        target = directory / f"youtube_{VIDEO_ID}.mp4"
+        shutil.copyfile(source, target)
+        video_download.youtube_title_sidecar(target).write_text("Original YT Title", encoding="utf-8")
+        video_download.youtube_meta_sidecar(target).write_text(
+            '{"title": "Original YT Title", "channel": "MIT OpenCourseWare"}',
+            encoding="utf-8",
+        )
+        return target
+
+    monkeypatch.setattr(web_app.shutil, "which", lambda executable: "/usr/bin/yt-dlp")
+    monkeypatch.setattr(web_app, "download_youtube", download)
+    monkeypatch.setattr(
+        web_app,
+        "fetch_youtube_metadata",
+        lambda url: video_download.YouTubeMetadata(
+            video_id=VIDEO_ID,
+            url=VIDEO_URL,
+            title="Original YT Title",
+            channel="MIT OpenCourseWare",
+        ),
+    )
+
+    client = TestClient(create_app(workspace))
+    response = client.post("/api/jobs/from-url", json={
+        "url": VIDEO_URL,
+        "title": "Bài 1: Đại số tuyến tính",
+        "tags": ["đại số", "mit"],
+        "notes": "Xem kỹ phần ma trận",
+    })
+    assert response.status_code == 202
+    job_id = response.json()["job_id"]
+    assert "_bai-1-dai-so-tuyen-tinh_" in job_id
+
+    detail = client.get(f"/api/jobs/{job_id}").json()
+    assert detail["video_name"] == "Bài 1: Đại số tuyến tính"
+    assert detail["title_source"] == "user"
+    assert detail["source_channel"] == "MIT OpenCourseWare"
+    assert detail["source_type"] == "youtube"
+    assert detail["tags"] == ["đại số", "mit"]
+    assert detail["notes"] == "Xem kỹ phần ma trận"
+
+
+def test_hydrate_workspace_youtube_titles_populates_channel(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    paths = web_app.WorkspacePaths.create(workspace, "job_legacy_channel")
+    store = web_app.CheckpointStore.create(
+        paths.job_state_file,
+        job_id="job_legacy_channel",
+        input_file=Path(f"input/youtube_{VIDEO_ID}.mp4"),
+    )
+    store.mark_job(web_app.JobStatus.COMPLETED)
+    store.save()
+
+    monkeypatch.setattr(
+        web_app,
+        "fetch_youtube_metadata",
+        lambda url: video_download.YouTubeMetadata(
+            video_id=VIDEO_ID,
+            url=VIDEO_URL,
+            title="Hydrated Title",
+            channel="3Blue1Brown",
+        ),
+    )
+    hydrated = web_app.hydrate_workspace_youtube_titles(workspace)
+    assert hydrated == 1
+    reloaded = read_json(paths.job_state_file)
+    assert reloaded["video_title"] == "Hydrated Title"
+    assert reloaded["source_channel"] == "3Blue1Brown"
+    assert reloaded["source_type"] == "youtube"
+
+
+def test_hydrate_does_not_pollute_youtube_cache_with_user_title(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    paths = web_app.WorkspacePaths.create(workspace, "job_user_named")
+    store = web_app.CheckpointStore.create(
+        paths.job_state_file,
+        job_id="job_user_named",
+        input_file=Path(f"input/youtube_{VIDEO_ID}.mp4"),
+        video_title="Custom User Name",
+        title_source="user",
+    )
+    store.mark_job(web_app.JobStatus.COMPLETED)
+    store.save()
+
+    monkeypatch.setattr(
+        web_app,
+        "fetch_youtube_metadata",
+        lambda url: video_download.YouTubeMetadata(
+            video_id=VIDEO_ID,
+            url=VIDEO_URL,
+            title="Real YouTube Title",
+            channel="Real Channel",
+        ),
+    )
+    hydrated = web_app.hydrate_workspace_youtube_titles(workspace)
+    assert hydrated == 1
+    reloaded = read_json(paths.job_state_file)
+    assert reloaded["video_title"] == "Custom User Name"
+    assert reloaded["source_channel"] == "Real Channel"
+    cache = read_json(workspace / ".youtube_titles.json")
+    assert cache[VIDEO_ID]["title"] == "Real YouTube Title"
+    assert cache[VIDEO_ID]["channel"] == "Real Channel"
+
+
+

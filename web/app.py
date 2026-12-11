@@ -4,7 +4,9 @@ import json
 import logging
 import os
 import shutil
+import threading
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from tempfile import TemporaryDirectory
 from collections.abc import Sequence
@@ -12,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, WebSocket
+from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -21,8 +23,10 @@ from web.video_download import (
     YOUTUBE_FILENAME_PATTERN,
     download_youtube,
     extract_youtube_video_id,
+    fetch_youtube_metadata,
     fetch_youtube_title,
     normalize_youtube_url,
+    read_youtube_meta_sidecar,
     read_youtube_title_sidecar,
     sanitize_video_title,
 )
@@ -30,14 +34,33 @@ from web.provider_settings import NAME_PATTERN, ProviderSelection, provider_cata
 
 from dubber.core.config import load_config
 from dubber.core.job_control import JobBusy, job_lock
+from dubber.core.job_index import load_or_refresh_search_index, match_job_index
+from dubber.core.job_metadata import (
+    generate_job_id,
+    normalize_search_text,
+    sanitize_job_title,
+    sanitize_notes,
+    sanitize_tags,
+    sync_job_title_file,
+)
 from dubber.pipeline import workflow
+from web.job_catalog import (
+    build_job_metadata_fields,
+    cache_youtube_metadata,
+    compute_job_summary_suggestion,
+    lookup_youtube_meta_cache,
+    persist_job_video_title,
+    resolve_job_video_name,
+    resolve_youtube_metadata,
+    workspace_root_for_job,
+)
 from web.studio import _write_lock
-from dubber.core.enums import JobStatus, StageName, StageStatus
+from dubber.core.enums import JobSourceType, JobStatus, JobTitleSource, StageName, StageStatus
 from dubber.core.io import read_json, write_json_atomic
 from dubber.core.paths import WorkspacePaths
 from dubber.orchestrator.checkpoint_store import CheckpointStore
 from dubber.pipeline.job_manager import JobManager, RunOptions
-from dubber.providers.factory import validate_provider_config
+from dubber.providers.factory import build_provider_bundle, llm_for_role, validate_provider_config
 from dubber.tts.web_review import (
     PersistentTTSReviewHandler,
     TTSReviewConflict,
@@ -55,64 +78,49 @@ DEFAULT_MAX_UPLOAD_BYTES = 20 * 1024 * 1024 * 1024
 logger = logging.getLogger(__name__)
 _DEFAULT_DOWNLOAD_YOUTUBE = download_youtube
 _DEFAULT_FETCH_YOUTUBE_TITLE = fetch_youtube_title
+_DEFAULT_FETCH_YOUTUBE_METADATA = fetch_youtube_metadata
 
 
-def _youtube_title_cache_file(workspace: Path) -> Path:
-    return workspace / ".youtube_titles.json"
+def _cache_youtube_title(
+    workspace: Path,
+    video_id: str,
+    title: str | None,
+    channel: str | None = None,
+) -> None:
+    cache_youtube_metadata(workspace, video_id, title, channel)
 
 
-def _cache_youtube_title(workspace: Path, video_id: str, title: str) -> None:
-    sanitized = sanitize_video_title(title)
-    if not sanitized or not video_id:
-        return
-    cache_file = _youtube_title_cache_file(workspace)
-    try:
-        current = read_json(cache_file) if cache_file.is_file() else {}
-        if not isinstance(current, dict):
-            current = {}
-        if current.get(video_id) != sanitized:
-            current[video_id] = sanitized
-            write_json_atomic(cache_file, current)
-    except Exception:
-        pass
+def _lookup_youtube_meta_cache(workspace: Path, video_id: str) -> tuple[str | None, str | None]:
+    return lookup_youtube_meta_cache(workspace, video_id)
 
 
 def _lookup_youtube_title_cache(workspace: Path, video_id: str) -> str | None:
-    if not video_id:
-        return None
-    cache_file = _youtube_title_cache_file(workspace)
-    if cache_file.is_file():
-        try:
-            current = read_json(cache_file)
-            if isinstance(current, dict):
-                return sanitize_video_title(current.get(video_id))
-        except Exception:
-            pass
-    return None
+    title, _ = lookup_youtube_meta_cache(workspace, video_id)
+    return title
 
 
 def _workspace_root_for_job(job_dir: Path) -> Path:
-    if job_dir.parent.name == "jobs" and job_dir.parent.parent.name.startswith("batch_"):
-        return job_dir.parent.parent.parent
-    return job_dir.parent
+    return workspace_root_for_job(job_dir)
 
 
-def _persist_job_video_title(workspace: Path, job_id: str, title: str) -> None:
-    sanitized = sanitize_video_title(title)
-    if not sanitized:
-        return
-    job_dir = _job_dir(workspace, job_id)
-    if (job_dir / "job_state.json").is_file():
-        try:
-            store = CheckpointStore.load(job_dir / "job_state.json")
-            store.set_video_title(sanitized)
-            store.save()
-        except Exception:
-            pass
-    try:
-        (job_dir / "video_title.txt").write_text(sanitized, encoding="utf-8")
-    except Exception:
-        pass
+def _persist_job_video_title(
+    workspace: Path,
+    job_id: str,
+    title: str | None,
+    *,
+    title_source: str | None = None,
+    source_channel: str | None = None,
+    source_url: str | None = None,
+    youtube_id: str | None = None,
+) -> None:
+    persist_job_video_title(
+        _job_dir(workspace, job_id),
+        title,
+        title_source=title_source,
+        source_channel=source_channel,
+        source_url=source_url,
+        youtube_id=youtube_id,
+    )
 
 
 class TTSReviewDecisionRequest(BaseModel):
@@ -135,6 +143,9 @@ class SourceJobRequest(ProviderSelection):
     domain: str | None = Field(default=None, max_length=100)
     domain_profile: str | None = Field(default=None, max_length=200)
     glossary_review: bool = False
+    title: str | None = Field(default=None, max_length=500)
+    tags: list[str] | None = Field(default=None, max_length=20)
+    notes: str | None = Field(default=None, max_length=1000)
 
 
 class URLJobRequest(ProviderSelection):
@@ -145,6 +156,9 @@ class URLJobRequest(ProviderSelection):
     domain: str | None = Field(default=None, max_length=100)
     domain_profile: str | None = Field(default=None, max_length=200)
     glossary_review: bool = False
+    title: str | None = Field(default=None, max_length=500)
+    tags: list[str] | None = Field(default=None, max_length=20)
+    notes: str | None = Field(default=None, max_length=1000)
 
     @field_validator("url")
     @classmethod
@@ -152,16 +166,44 @@ class URLJobRequest(ProviderSelection):
         return normalize_youtube_url(value)
 
 
+class JobMetadataUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    video_title: str | None = Field(default=None, max_length=500)
+    tags: list[str] | None = Field(default=None, max_length=20)
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class SuggestMetadataRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    use_llm: bool = True
+    apply_title: bool = False
+
+
 def create_app(
     workspace_dir: str | Path = "workspace",
     trusted_dirs: Sequence[str | Path] | None = None,
     config_path: str | Path | None = None,
+    *,
+    auto_hydrate: bool = True,
 ) -> FastAPI:
     workspace = Path(workspace_dir)
     app_started_at = datetime.now(timezone.utc)
     trusted_roots = _resolve_trusted_dirs(trusted_dirs)
     selected_config_path = Path(config_path) if config_path is not None else None
-    app = FastAPI(title="Video Dubber Studio")
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if auto_hydrate and not os.environ.get("PYTEST_CURRENT_TEST"):
+            threading.Thread(
+                target=hydrate_workspace_youtube_titles,
+                args=(workspace,),
+                daemon=True,
+            ).start()
+        yield
+
+    app = FastAPI(title="Video Dubber Studio", lifespan=lifespan)
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -251,8 +293,20 @@ def create_app(
             expected="video",
         )
         _preflight_provider_with_selection(payload.provider_mode, selected_config_path, payload)
-        job_id = f"job_{uuid.uuid4().hex[:12]}"
-        _create_pending_job(workspace, job_id, input_path.name)
+        user_title = sanitize_job_title(payload.title)
+        tags = sanitize_tags(payload.tags)
+        notes = sanitize_notes(payload.notes)
+        job_id = generate_job_id(user_title or input_path.stem)
+        _create_pending_job(
+            workspace,
+            job_id,
+            input_path.name,
+            video_title=user_title,
+            title_source=JobTitleSource.USER.value if user_title else JobTitleSource.HOST.value,
+            source_type=JobSourceType.HOST.value,
+            tags=tags,
+            notes=notes,
+        )
         background_tasks.add_task(
             _run_source_job,
             workspace,
@@ -271,6 +325,7 @@ def create_app(
                 "job_id": job_id,
                 "status": "queued",
                 "filename": input_path.name,
+                "video_name": user_title or input_path.name,
                 "source": "trusted_dir",
             },
         )
@@ -280,29 +335,68 @@ def create_app(
         _preflight_provider_with_selection(payload.provider_mode, selected_config_path, payload)
         if shutil.which("yt-dlp") is None:
             raise HTTPException(503, "Chưa cài yt-dlp trên máy chủ")
-        job_id = f"job_{uuid.uuid4().hex[:12]}"
         video_id = extract_youtube_video_id(payload.url)
         filename = f"youtube_{video_id}.mp4"
-        title: str | None = None
-        if download_youtube is _DEFAULT_DOWNLOAD_YOUTUBE or fetch_youtube_title is not _DEFAULT_FETCH_YOUTUBE_TITLE:
-            title = sanitize_video_title(fetch_youtube_title(payload.url))
-        if title:
-            _cache_youtube_title(workspace, video_id, title)
-        _create_pending_job(workspace, job_id, filename, video_title=title)
+        user_title = sanitize_job_title(payload.title)
+        tags = sanitize_tags(payload.tags)
+        notes = sanitize_notes(payload.notes)
+        yt_title, yt_channel = resolve_youtube_metadata(
+            payload.url,
+            fetch_title_fn=fetch_youtube_title,
+            fetch_meta_fn=fetch_youtube_metadata,
+            is_custom_fetch_title=fetch_youtube_title is not _DEFAULT_FETCH_YOUTUBE_TITLE,
+            allow_default_network=(
+                download_youtube is _DEFAULT_DOWNLOAD_YOUTUBE
+                or fetch_youtube_metadata is not _DEFAULT_FETCH_YOUTUBE_METADATA
+            ),
+        )
+        if yt_title or yt_channel:
+            _cache_youtube_title(workspace, video_id, yt_title, yt_channel)
+        effective_title = user_title or yt_title
+        title_source = JobTitleSource.USER.value if user_title else (JobTitleSource.YOUTUBE.value if yt_title else None)
+        job_id = generate_job_id(effective_title or f"youtube_{video_id}")
+        _create_pending_job(
+            workspace,
+            job_id,
+            filename,
+            video_title=effective_title,
+            title_source=title_source,
+            source_type=JobSourceType.YOUTUBE.value,
+            source_url=payload.url,
+            source_channel=yt_channel,
+            youtube_id=video_id,
+            tags=tags,
+            notes=notes,
+        )
         background_tasks.add_task(
-            _run_url_job, workspace, payload, job_id, selected_config_path, _max_upload_bytes(), title,
+            _run_url_job,
+            workspace,
+            payload,
+            job_id,
+            selected_config_path,
+            _max_upload_bytes(),
+            effective_title,
+            title_source=title_source,
+            initial_channel=yt_channel,
         )
         return JSONResponse(status_code=202, content={
             "job_id": job_id,
             "status": "queued",
             "filename": filename,
-            "video_name": title or filename,
+            "video_name": effective_title or filename,
+            "source_channel": yt_channel,
             "source": "youtube",
         })
 
     @app.get("/api/jobs")
-    def list_jobs() -> dict[str, list[dict[str, Any]]]:
+    def list_jobs(
+        q: str | None = Query(None, max_length=300),
+        source_type: str | None = Query(None, max_length=32),
+        tag: str | None = Query(None, max_length=64),
+    ) -> dict[str, list[dict[str, Any]]]:
         jobs: list[dict[str, Any]] = []
+        norm_tag_filter = normalize_search_text(tag) if tag else ""
+        query_text = (q or "").strip()
         if workspace.exists():
             state_paths = list(workspace.glob("*/job_state.json")) + list(workspace.glob("batch_*/jobs/*/job_state.json"))
             for state_path in sorted(state_paths):
@@ -310,6 +404,27 @@ def create_app(
                 if state.get("status") == "running" and (state_path.parent / ".pause-requested").exists():
                     state["status"] = JobStatus.PAUSE_REQUESTED.value
                 job_dir = state_path.parent
+                meta = _job_metadata_fields(workspace, job_dir, state)
+                if source_type and meta["source_type"] != source_type:
+                    continue
+                if norm_tag_filter and not any(normalize_search_text(item) == norm_tag_filter for item in meta["tags"]):
+                    continue
+                match_info: dict[str, Any] = {}
+                if query_text:
+                    index_doc = load_or_refresh_search_index(
+                        job_dir,
+                        video_name=meta["video_name"],
+                        state=state,
+                        write_disk=(job_dir / "artifacts").is_dir(),
+                    )
+                    matched = match_job_index(index_doc, query_text)
+                    if matched is None:
+                        continue
+                    match_info = {
+                        "match_score": matched.score,
+                        "match_source": matched.match_source,
+                        "match_snippet": matched.match_snippet,
+                    }
                 stages = state.get("stages", {})
                 completed_stages = sum(
                     1 for stage in stages.values()
@@ -318,7 +433,7 @@ def create_app(
                 total_stages = len(StageName)
                 jobs.append({
                     "job_id": state["job_id"],
-                    "video_name": _video_name(job_dir, state),
+                    **meta,
                     "status": state["status"],
                     "current_stage": state.get("current_stage"),
                     "updated_at": state["updated_at"],
@@ -338,7 +453,10 @@ def create_app(
                     ),
                     "batch_id": _batch_id_for_job(workspace, job_dir),
                     "last_error": state.get("last_error"),
+                    **match_info,
                 })
+        if query_text:
+            jobs.sort(key=lambda item: (int(item.get("match_score") or 0), str(item.get("updated_at") or "")), reverse=True)
         return {"jobs": jobs}
 
     @app.post("/api/jobs", status_code=202)
@@ -350,6 +468,9 @@ def create_app(
         domain: str | None = Query(None, max_length=100),
         domain_profile: str | None = Query(None, max_length=200),
         glossary_review: bool = False,
+        title: str | None = Query(None, max_length=500),
+        tags: str | None = Query(None, max_length=1000),
+        notes: str | None = Query(None, max_length=1000),
         asr_model: str | None = Query(None, min_length=1, max_length=200, pattern=NAME_PATTERN),
         llm_model: str | None = Query(None, min_length=1, max_length=200, pattern=NAME_PATTERN),
         tts_model: str | None = Query(None, min_length=1, max_length=200, pattern=NAME_PATTERN),
@@ -384,7 +505,11 @@ def create_app(
             raise HTTPException(status_code=422, detail=exc.errors()) from exc
 
         _preflight_provider_with_selection(provider_mode, selected_config_path, selection)
-        job_id = f"job_{uuid.uuid4().hex[:12]}"
+        user_title = sanitize_job_title(title)
+        parsed_tags = sanitize_tags(tags)
+        cleaned_notes = sanitize_notes(notes)
+        effective_title = user_title or safe_name
+        job_id = generate_job_id(user_title or Path(safe_name).stem)
         upload_dir = workspace / "_uploads"
         upload_dir.mkdir(parents=True, exist_ok=True)
         upload_path = upload_dir / f"{job_id}_{safe_name}"
@@ -404,7 +529,16 @@ def create_app(
             partial_path.unlink(missing_ok=True)
             raise
 
-        _create_pending_job(workspace, job_id, safe_name)
+        _create_pending_job(
+            workspace,
+            job_id,
+            safe_name,
+            video_title=effective_title,
+            title_source=JobTitleSource.USER.value if user_title else JobTitleSource.UPLOAD.value,
+            source_type=JobSourceType.UPLOAD.value,
+            tags=parsed_tags,
+            notes=cleaned_notes,
+        )
         background_tasks.add_task(
             _run_uploaded_job,
             workspace,
@@ -419,7 +553,12 @@ def create_app(
         )
         return JSONResponse(
             status_code=202,
-            content={"job_id": job_id, "status": "queued", "filename": safe_name},
+            content={
+                "job_id": job_id,
+                "status": "queued",
+                "filename": safe_name,
+                "video_name": effective_title,
+            },
         )
 
     @app.get("/api/batches")
@@ -456,6 +595,88 @@ def create_app(
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id: str) -> dict[str, Any]:
         return _read_job_state(workspace, job_id, app_started_at=app_started_at)
+
+    @app.patch("/api/jobs/{job_id}/metadata")
+    def update_job_metadata(job_id: str, payload: JobMetadataUpdateRequest) -> dict[str, Any]:
+        job_dir = _job_dir(workspace, job_id)
+        with _write_lock(_paths_for_job_dir(job_dir)):
+            _ensure_job_exists(job_dir)
+            store = CheckpointStore.load(job_dir / "job_state.json")
+            fields_set = payload.model_fields_set
+            updates: dict[str, Any] = {}
+            if "video_title" in fields_set:
+                cleaned_title = sanitize_job_title(payload.video_title)
+                updates["video_title"] = cleaned_title
+                updates["title_source"] = JobTitleSource.USER.value if cleaned_title else None
+                sync_job_title_file(job_dir, cleaned_title)
+            if "tags" in fields_set:
+                updates["tags"] = sanitize_tags(payload.tags)
+            if "notes" in fields_set:
+                updates["notes"] = sanitize_notes(payload.notes)
+            if updates:
+                store.update_metadata(**updates)
+                store.save()
+                load_or_refresh_search_index(
+                    job_dir,
+                    write_disk=(job_dir / "artifacts").is_dir(),
+                )
+            return _read_job_state(workspace, job_id, app_started_at=app_started_at)
+
+    @app.post("/api/jobs/{job_id}/suggest-metadata")
+    def suggest_job_metadata(
+        job_id: str,
+        payload: SuggestMetadataRequest = Body(default_factory=SuggestMetadataRequest),
+    ) -> dict[str, Any]:
+        job_dir = _job_dir(workspace, job_id)
+        _ensure_job_exists(job_dir)
+        has_content = any(
+            (job_dir / "artifacts" / name).is_file()
+            for name in (
+                "transcript.v1.json",
+                "dubbing_cues.v3.json",
+                "dubbing_cues.v2.json",
+                "translated.v3.json",
+                "translated.v2.json",
+                "glossary.locked.json",
+                "glossary.draft.json",
+            )
+        )
+        if not has_content:
+            raise HTTPException(
+                status_code=409,
+                detail="Chưa có dữ liệu transcript hoặc bản dịch để gợi ý tóm tắt",
+            )
+        paths = _paths_for_job_dir(job_dir)
+        current_title = CheckpointStore.load(job_dir / "job_state.json").state.video_title
+        mode, suggestion = compute_job_summary_suggestion(
+            job_dir,
+            paths,
+            video_title=current_title,
+            use_llm=payload.use_llm,
+            bundle_factory=build_provider_bundle,
+            llm_for_role_fn=llm_for_role,
+        )
+        with _write_lock(paths):
+            _ensure_job_exists(job_dir)
+            store = CheckpointStore.load(job_dir / "job_state.json")
+            updates: dict[str, Any] = {
+                "auto_title_vi": suggestion.get("auto_title_vi"),
+                "content_summary": suggestion.get("content_summary"),
+                "keywords": suggestion.get("keywords") or (),
+            }
+            if payload.apply_title and suggestion.get("auto_title_vi"):
+                updates["video_title"] = suggestion["auto_title_vi"]
+                updates["title_source"] = JobTitleSource.AUTO.value
+                sync_job_title_file(job_dir, str(suggestion["auto_title_vi"]))
+            store.update_metadata(**updates)
+            store.save()
+            load_or_refresh_search_index(job_dir, write_disk=(job_dir / "artifacts").is_dir())
+            return {
+                "job_id": job_id,
+                "mode": mode,
+                "suggestion": suggestion,
+                "job": _read_job_state(workspace, job_id, app_started_at=app_started_at),
+            }
 
     @app.get("/api/jobs/{job_id}/resume-plan")
     def get_resume_plan(
@@ -744,31 +965,93 @@ def _run_url_job(
     config_path: Path | None,
     max_bytes: int,
     initial_title: str | None = None,
+    *,
+    title_source: str | None = None,
+    initial_channel: str | None = None,
 ) -> None:
     video_id = extract_youtube_video_id(payload.url)
     filename = f"youtube_{video_id}.mp4"
     resolved_title = sanitize_video_title(initial_title)
+    resolved_channel = sanitize_video_title(initial_channel)
+    effective_title_source = title_source
+    tags = sanitize_tags(payload.tags)
+    notes = sanitize_notes(payload.notes)
     try:
         download_dir = workspace / "_downloads"
         download_dir.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix=f"{job_id}_", dir=download_dir) as temporary:
             with job_lock(workspace / job_id):
                 input_path = download_youtube(payload.url, Path(temporary), max_bytes)
-            sidecar_title = read_youtube_title_sidecar(input_path)
-            if sidecar_title:
-                resolved_title = sidecar_title
-            elif not resolved_title and (
-                download_youtube is _DEFAULT_DOWNLOAD_YOUTUBE
-                or fetch_youtube_title is not _DEFAULT_FETCH_YOUTUBE_TITLE
-            ):
-                resolved_title = sanitize_video_title(fetch_youtube_title(payload.url))
-            if resolved_title:
-                _persist_job_video_title(workspace, job_id, resolved_title)
-                _cache_youtube_title(workspace, video_id, resolved_title)
+            meta_sidecar = read_youtube_meta_sidecar(input_path)
+            sidecar_title = read_youtube_title_sidecar(input_path) or (meta_sidecar or {}).get("title")
+            sidecar_channel = (meta_sidecar or {}).get("channel")
+            if sidecar_channel:
+                resolved_channel = sanitize_video_title(sidecar_channel)
+
+            job_dir = workspace / job_id
+            state_file = job_dir / "job_state.json"
+            if state_file.is_file():
+                try:
+                    latest_state = read_json(state_file)
+                    if isinstance(latest_state, dict) and latest_state.get("title_source") == JobTitleSource.USER.value:
+                        effective_title_source = JobTitleSource.USER.value
+                        resolved_title = sanitize_video_title(latest_state.get("video_title")) or resolved_title
+                except (OSError, ValueError) as exc:
+                    logger.debug("failed reading latest job_state during url download %s: %s", job_id, exc)
+
+            if effective_title_source != JobTitleSource.USER.value:
+                if sidecar_title:
+                    resolved_title = sanitize_video_title(sidecar_title)
+                    effective_title_source = JobTitleSource.YOUTUBE.value
+                elif not resolved_title:
+                    fetched_title, fetched_channel = resolve_youtube_metadata(
+                        payload.url,
+                        fetch_title_fn=fetch_youtube_title,
+                        fetch_meta_fn=fetch_youtube_metadata,
+                        is_custom_fetch_title=fetch_youtube_title is not _DEFAULT_FETCH_YOUTUBE_TITLE,
+                        allow_default_network=(
+                            download_youtube is _DEFAULT_DOWNLOAD_YOUTUBE
+                            or fetch_youtube_metadata is not _DEFAULT_FETCH_YOUTUBE_METADATA
+                        ),
+                    )
+                    resolved_title = fetched_title
+                    resolved_channel = resolved_channel or fetched_channel
+                    if resolved_title:
+                        effective_title_source = JobTitleSource.YOUTUBE.value
+            if resolved_title or resolved_channel:
+                _persist_job_video_title(
+                    workspace,
+                    job_id,
+                    resolved_title if effective_title_source != JobTitleSource.USER.value else None,
+                    title_source=effective_title_source,
+                    source_channel=resolved_channel,
+                    source_url=payload.url,
+                    youtube_id=video_id,
+                )
+                _cache_youtube_title(
+                    workspace,
+                    video_id,
+                    sidecar_title or (resolved_title if effective_title_source != JobTitleSource.USER.value else None),
+                    resolved_channel,
+                )
             _run_source_job(
-                workspace, input_path, job_id, payload.provider_mode, payload.domain,
-                payload.domain_profile, payload.glossary_review, config_path,
-                payload, video_title=resolved_title,
+                workspace,
+                input_path,
+                job_id,
+                payload.provider_mode,
+                payload.domain,
+                payload.domain_profile,
+                payload.glossary_review,
+                config_path,
+                payload,
+                video_title=None if effective_title_source == JobTitleSource.USER.value else resolved_title,
+                title_source=effective_title_source,
+                source_type=JobSourceType.YOUTUBE.value,
+                source_url=payload.url,
+                source_channel=resolved_channel,
+                youtube_id=video_id,
+                tags=tags,
+                notes=notes,
             )
     except JobBusy:
         return
@@ -788,6 +1071,13 @@ def _run_source_job(
     selection: ProviderSelection | None = None,
     *,
     video_title: str | None = None,
+    title_source: str | None = None,
+    source_type: str | None = None,
+    source_url: str | None = None,
+    source_channel: str | None = None,
+    youtube_id: str | None = None,
+    tags: tuple[str, ...] = (),
+    notes: str | None = None,
 ) -> None:
     try:
         title = sanitize_video_title(video_title)
@@ -807,6 +1097,13 @@ def _run_source_job(
             tts_voice=selection.tts_voice if selection else None,
             stage_model_overrides=selection.stage_model_overrides() if selection else (),
             video_title=title,
+            title_source=title_source,
+            source_type=source_type,
+            source_url=source_url,
+            source_channel=sanitize_video_title(source_channel),
+            youtube_id=youtube_id,
+            tags=tags,
+            notes=sanitize_notes(notes),
         ))
     except JobBusy:
         return
@@ -880,6 +1177,13 @@ def _create_pending_job(
     input_name: str,
     *,
     video_title: str | None = None,
+    title_source: str | None = None,
+    source_type: str | None = None,
+    source_url: str | None = None,
+    source_channel: str | None = None,
+    youtube_id: str | None = None,
+    tags: tuple[str, ...] = (),
+    notes: str | None = None,
 ) -> None:
     paths = WorkspacePaths.create(workspace, job_id)
     title = sanitize_video_title(video_title)
@@ -888,6 +1192,13 @@ def _create_pending_job(
         job_id=job_id,
         input_file=Path(input_name),
         video_title=title,
+        title_source=title_source,
+        source_type=source_type,
+        source_url=source_url,
+        source_channel=sanitize_video_title(source_channel),
+        youtube_id=youtube_id,
+        tags=tags,
+        notes=notes,
     )
     store.mark_job(JobStatus.PENDING)
     store.save()
@@ -1054,37 +1365,65 @@ def hydrate_workspace_youtube_titles(workspace: Path) -> int:
         job_dir = state_path.parent
         try:
             state = read_json(state_path)
-        except Exception:
+        except (OSError, ValueError) as exc:
+            logger.debug("skipping unreadable job_state %s: %s", state_path, exc)
             continue
         if not isinstance(state, dict):
             continue
-        if sanitize_video_title(state.get("video_title")):
-            continue
+        existing_title = sanitize_video_title(state.get("video_title"))
+        existing_channel = sanitize_video_title(state.get("source_channel"))
+        is_user_title = state.get("title_source") == JobTitleSource.USER.value
         input_file = str(state.get("input_file") or "").strip()
         filename = Path(input_file).name if input_file else ""
         match = YOUTUBE_FILENAME_PATTERN.match(filename)
-        if not match:
+        video_id = str(state.get("youtube_id") or "").strip() or (match.group(1) if match else "")
+        if not video_id:
             continue
-        video_id = match.group(1)
-        title = _lookup_youtube_title_cache(workspace, video_id)
-        if not title:
-            title = sanitize_video_title(fetch_youtube_title(f"https://www.youtube.com/watch?v={video_id}"))
-        if not title:
+        if existing_title and existing_channel:
             continue
-        _cache_youtube_title(workspace, video_id, title)
-        try:
-            (job_dir / "video_title.txt").write_text(title, encoding="utf-8")
-        except Exception:
-            pass
+        cached_title, cached_channel = _lookup_youtube_meta_cache(workspace, video_id)
+        yt_title = cached_title if not existing_title else None
+        yt_channel = existing_channel or cached_channel
+        need_title = (not existing_title and not yt_title)
+        need_channel = (not yt_channel and fetch_youtube_title is _DEFAULT_FETCH_YOUTUBE_TITLE)
+        if need_title or need_channel:
+            yt_url = f"https://www.youtube.com/watch?v={video_id}"
+            fetched_title, fetched_channel = resolve_youtube_metadata(
+                yt_url,
+                fetch_title_fn=fetch_youtube_title,
+                fetch_meta_fn=fetch_youtube_metadata,
+                is_custom_fetch_title=fetch_youtube_title is not _DEFAULT_FETCH_YOUTUBE_TITLE,
+                allow_default_network=True,
+            )
+            yt_title = yt_title or fetched_title
+            yt_channel = yt_channel or fetched_channel
+        if not yt_title and not yt_channel:
+            continue
+        _cache_youtube_title(workspace, video_id, yt_title, yt_channel)
+        if yt_title and not existing_title:
+            sync_job_title_file(job_dir, yt_title)
         if state.get("status") not in {"running", "pending", "pause_requested"}:
             try:
                 with _write_lock(_paths_for_job_dir(job_dir)):
                     store = CheckpointStore.load(state_path)
-                    if not store.state.video_title:
-                        store.set_video_title(title)
+                    updates: dict[str, Any] = {}
+                    if yt_title and not store.state.video_title and not is_user_title:
+                        updates["video_title"] = yt_title
+                        updates["title_source"] = JobTitleSource.YOUTUBE.value
+                    if yt_channel and not store.state.source_channel:
+                        updates["source_channel"] = yt_channel
+                    if not store.state.source_type:
+                        updates["source_type"] = JobSourceType.YOUTUBE.value
+                    if not store.state.youtube_id:
+                        updates["youtube_id"] = video_id
+                    if not store.state.source_url:
+                        updates["source_url"] = f"https://www.youtube.com/watch?v={video_id}"
+                    if updates:
+                        store.update_metadata(**updates)
                         store.save()
-            except Exception:
-                pass
+                        load_or_refresh_search_index(job_dir, write_disk=(job_dir / "artifacts").is_dir())
+            except (JobBusy, OSError, ValueError) as exc:
+                logger.debug("hydration metadata save skipped for %s: %s", job_dir.name, exc)
         hydrated += 1
     return hydrated
 
@@ -1106,6 +1445,10 @@ def _ensure_job_exists(job_dir: Path) -> None:
         raise HTTPException(status_code=404, detail="Job not found")
 
 
+def _job_metadata_fields(workspace: Path, job_dir: Path, state: dict[str, Any]) -> dict[str, Any]:
+    return build_job_metadata_fields(job_dir, state)
+
+
 def _read_job_state(
     workspace: Path,
     job_id: str,
@@ -1115,7 +1458,7 @@ def _read_job_state(
     job_dir = _job_dir(workspace, job_id)
     _ensure_job_exists(job_dir)
     state = read_json(job_dir / "job_state.json")
-    state["video_name"] = _video_name(job_dir, state)
+    state.update(_job_metadata_fields(workspace, job_dir, state))
     state["interrupted_recoverable"] = (
         _is_interrupted_running_job(state, app_started_at)
         if app_started_at is not None
@@ -1129,52 +1472,7 @@ def _read_job_state(
 
 
 def _video_name(job_dir: Path, state: dict[str, Any]) -> str | None:
-    video_title = sanitize_video_title(state.get("video_title"))
-    if video_title:
-        return video_title
-
-    for candidate in (job_dir / "video_title.txt", job_dir / "input" / "video_title.txt"):
-        if candidate.is_file() and not candidate.is_symlink():
-            try:
-                title = sanitize_video_title(candidate.read_text(encoding="utf-8"))
-                if title:
-                    return title
-            except OSError:
-                pass
-
-    metadata_path = job_dir / "input" / "input_metadata.v1.json"
-    if metadata_path.is_file() and not metadata_path.is_symlink():
-        try:
-            meta = read_json(metadata_path)
-            if isinstance(meta, dict):
-                title = sanitize_video_title(meta.get("video_title"))
-                if title:
-                    return title
-        except Exception:
-            pass
-
-    input_file = str(state.get("input_file") or "").strip()
-    filename = Path(input_file).name if input_file else ""
-    if not filename:
-        input_dir = job_dir / "input"
-        if input_dir.exists():
-            candidates = sorted(
-                path for path in input_dir.iterdir()
-                if path.is_file() and path.suffix.lower() in UPLOAD_EXTENSIONS
-            )
-            if candidates:
-                filename = candidates[0].name
-
-    if filename:
-        match = YOUTUBE_FILENAME_PATTERN.match(filename)
-        if match:
-            video_id = match.group(1)
-            cached = _lookup_youtube_title_cache(_workspace_root_for_job(job_dir), video_id)
-            if cached:
-                return cached
-        return filename
-
-    return None
+    return resolve_job_video_name(job_dir, state)
 
 
 
