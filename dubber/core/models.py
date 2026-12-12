@@ -303,6 +303,7 @@ class TTSServiceConfig:
     api_key: str = ""
     model: str = "tts-1"
     voice: str = "nova"
+    batch_size: int = 1
     quality_retry_attempts: int = 3
     rephrase_attempts: int = 2
     max_speedup_ratio: float = 1.2

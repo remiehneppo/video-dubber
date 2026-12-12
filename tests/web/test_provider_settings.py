@@ -296,3 +296,78 @@ def test_preflight_validates_stage_model_overrides_and_rejects_bad_gguf(tmp_path
     )
     assert bad_gguf.status_code == 400
     assert "missing.gguf" in bad_gguf.json()["detail"]
+
+
+def test_vieneu_capabilities_and_preview(tmp_path, provider_config, monkeypatch):
+    from dubber.tts.mock import synthesize_tone_wav
+    wav = tmp_path / "sample.wav"
+    synthesize_tone_wav(wav, 200)
+
+    def handler(request):
+        if request.url.path.endswith("/voices"):
+            return httpx.Response(200, json={"data": [{"id": "Mai", "source": "custom"}]})
+        if request.url.path.endswith("/speech"):
+            assert json.loads(request.content)["voice"] == "Mai"
+            return httpx.Response(200, content=wav.read_bytes())
+        return httpx.Response(200, json={"data": [{"id": "tts-default", "capabilities": {"batching": True}}]})
+
+    mock_catalog(monkeypatch, handler)
+    client = TestClient(create_app(tmp_path / "workspace", config_path=provider_config))
+    data = client.get("/api/provider-settings").json()
+    assert data["voices"][0]["source"] == "cloned"
+    assert data["tts_capabilities"]["tts-default"]["capabilities"]["batching"]
+    assert client.post("/api/tts/preview", json={"text": "Xin chào", "voice": "Mai"}).content == wav.read_bytes()
+    assert client.post("/api/tts/preview", json={"text": " "}).status_code == 422
+
+
+def test_voice_management_guard_and_upload(tmp_path, provider_config, monkeypatch):
+    from dubber.tts.mock import synthesize_tone_wav
+    import base64
+    sample = tmp_path / "sample.wav"
+    synthesize_tone_wav(sample, 3300)
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "Mai", "name": "Mai", "source": "preset"}]})
+        data = json.loads(request.content)
+        assert base64.b64decode(data["ref_audio_base64"]) == sample.read_bytes()
+        assert "ref_audio" not in data
+        return httpx.Response(201, json={"name": "Lan"})
+
+    mock_catalog(monkeypatch, handler)
+    monkeypatch.setenv("VIDEO_DUBBER_VOICE_ADMIN_KEY", "test-key")
+    client = TestClient(create_app(tmp_path / "workspace", config_path=provider_config))
+    url = "/api/voices?name=Lan&consent=true"
+    assert client.post(url).status_code == 403
+    client.headers["X-Voice-Key"] = "test-key"
+    assert client.delete("/api/voices/Mai").status_code == 409
+    assert client.post(url, content=b"broken").status_code == 422
+    assert client.post(url.replace("Lan", "Mai"), content=sample.read_bytes()).status_code == 409
+    assert client.post(url, content=sample.read_bytes()).status_code == 201
+
+
+def test_preview_checks_exact_voice_features_and_backpressure(tmp_path, provider_config, monkeypatch):
+    calls = []
+
+    def handler(request):
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{
+                "id": "tts-default", "owned_by": "vieneu", "sample_rates": [24000],
+                "capabilities": {"streaming": True},
+            }]})
+        if request.url.path.endswith("/voices"):
+            return httpx.Response(200, json={"data": [{"id": "Mai Anh"}]})
+        calls.append(json.loads(request.content))
+        return httpx.Response(429, headers={"Retry-After": "7"})
+
+    mock_catalog(monkeypatch, handler)
+    client = TestClient(create_app(tmp_path / "workspace", config_path=provider_config))
+    url = "/api/tts/preview"
+    sample = {"text": "Xin chào", "voice": "Mai Anh", "stream": True}
+    assert client.post(url, json={**sample, "voice": "Mai"}).status_code == 422
+    for options in ({"emotion": "[cười]"}, {"phoneme_dict": {"AI": "ai"}}):
+        assert client.post(url, json={**sample, "speech": options}).status_code == 422
+    assert not calls
+    result = client.post(url, json=sample)
+    assert result.status_code == 429 and result.headers["Retry-After"] == "7"
+    assert len(calls) == 1 and calls[0]["stream"] is True

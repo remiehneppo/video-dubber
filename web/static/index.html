@@ -119,6 +119,26 @@
                 <summary>Model cho các role LLM khác</summary>
                 <div id="stage-models-extra-grid" class="form-grid"></div>
               </details>
+              <div class="studio-buttons">
+                <input id="voice-sample" aria-label="Câu nghe thử" maxlength="1000" value="Xin chào, đây là giọng đọc cho video của bạn.">
+                <button class="button" type="button" id="voice-preview">▶ Nghe thử</button>
+                <span id="voice-capabilities" class="muted" role="status"></span>
+              </div>
+              <details id="voice-library" hidden>
+                <summary>Quản lý giọng tùy chỉnh</summary>
+                <div class="speech-options">
+                  <label>Khóa quản trị giọng<input type="password" autocomplete="off" id="voice-key"></label>
+                  <label>Tên giọng mới<input id="voice-name" maxlength="64"></label>
+                  <label>Mẫu WAV 16-bit, 3–8 giây<input type="file" accept=".wav" id="voice-file"></label>
+                </div>
+                <label><input type="checkbox" id="voice-consent"> Tôi có quyền sử dụng mẫu này và đồng ý lưu giọng trên máy chủ dùng chung.</label>
+                <div class="studio-buttons">
+                  <button type="button" class="button" id="voice-clean">Nghe mẫu đã lọc nhiễu</button>
+                  <button type="button" class="button" id="voice-add">Lọc nhiễu và lưu giọng</button>
+                  <button type="button" class="button" id="voice-delete">Xóa giọng đang chọn</button>
+                </div>
+                <audio id="voice-clean-player" controls hidden></audio>
+              </details>
               <p id="tts-voice-description" class="muted">Giọng có sẵn và giọng clone đã lưu được lấy từ TTS server.</p>
               <button type="button" class="button" id="reload-provider-settings">Tải lại danh sách</button>
               <p id="provider-settings-status" class="muted" role="status"></p>

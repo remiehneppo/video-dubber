@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from dubber.tts.speech import inference_text
+from dubber.providers.tts_openai_compatible import OpenAICompatibleTTSProvider
+
 import shutil
 
 from collections.abc import Awaitable, Callable
@@ -54,6 +57,10 @@ def produce_mock_tts_segment(*, paths: WorkspacePaths, segment: dict[str, Any]) 
     raw_audio_path = paths.tts_dir / f"{segment_id}.raw.wav"
     tts_duration_ms = max(100, int(orig_ms * 1.1))
     synthesize_tone_wav(raw_audio_path, tts_duration_ms)
+    return realign_mock_segment(paths, segment, raw_audio_path, tts_duration_ms)
+
+
+def realign_mock_segment(paths, segment, raw_audio_path, tts_duration_ms):
     return _align_segment(
         paths=paths,
         segment=segment,
@@ -253,6 +260,8 @@ async def produce_provider_tts_segment(
     allow_destructive_omit: bool = False,
     concurrency: ProviderConcurrency | None = None,
     llm_request_executor: LLMRequestExecutor | None = None,
+    initial_audio: bytes | None = None,
+    reused_raw: bool = False,
     require_rephrase_approval: bool = False,
     check_pause=None,
 ) -> dict[str, Any]:
@@ -293,6 +302,11 @@ async def produce_provider_tts_segment(
         return row
 
     tts_voice = voice if voice != "default" else getattr(provider_bundle.tts, "voice", voice)
+    speech = segment.get("speech", {})
+    tts_voice = speech.get("voice") or tts_voice
+    options = {"phoneme_dict": speech["phoneme_dict"]} if speech.get("phoneme_dict") else {}
+    if isinstance(provider_bundle.tts, OpenAICompatibleTTSProvider):
+        options["check_pause"] = check_pause
     source_text = text
     current_text = text
     synthesis_attempts = 0
@@ -314,14 +328,18 @@ async def produce_provider_tts_segment(
                 check_pause()
             synthesis_attempts += 1
             attempt_path = paths.tts_dir / f"{segment_id}.attempt_{synthesis_attempts:03d}.wav"
-            if concurrency is None:
+            prepared = inference_text(current_text, speech)
+            if synthesis_attempts == 1 and initial_audio is not None:
+                tts_result = provider_bundle.tts.write_audio(initial_audio, attempt_path)
+                tts_result.provider_metadata["reused_raw" if reused_raw else "batch"] = True
+            elif concurrency is None:
                 tts_result = await provider_bundle.tts.synthesize(
-                    current_text, voice=tts_voice, output_path=attempt_path
+                    prepared, voice=tts_voice, output_path=attempt_path, **options
                 )
             else:
                 tts_result = await concurrency.run_tts(
                     lambda: provider_bundle.tts.synthesize(
-                        current_text, voice=tts_voice, output_path=attempt_path
+                        prepared, voice=tts_voice, output_path=attempt_path, **options
                     )
                 )
             provider_metadata = tts_result.provider_metadata

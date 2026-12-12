@@ -64,3 +64,9 @@ textarea::placeholder {
 .studio-fields>label.check-field input{width:16px;height:16px;margin:0;accent-color:var(--blue)}
 .studio-subtitle-overlay{position:absolute;bottom:42px;left:6%;right:6%;width:fit-content;max-width:88%;margin:0 auto;padding:6px 14px;background:#000000cc;color:#fff;border-radius:6px;font:600 15px/1.4 var(--font);text-align:center;pointer-events:none;z-index:10;box-shadow:0 2px 8px #000a}
 .studio-timeline button.overflow{background:#622731;border-color:var(--red);color:#fff}.studio-timeline button[aria-current="true"]{outline:2px solid var(--blue);outline-offset:1px;z-index:3}.studio-cue.overflow{background:var(--red-soft);box-shadow:inset 3px 0 var(--red)}.studio-cue.overflow.active{outline:2px solid var(--blue);outline-offset:-2px}.studio-overflow-badge{display:block;width:fit-content;border:1px solid var(--red);border-radius:4px;padding:2px 6px;color:var(--red);font-size:12px;font-weight:600}.studio-fields.overflow{border-top:2px solid var(--red)}.studio-fields>.studio-timing-warning{padding:10px;border:1px solid var(--red);border-radius:5px;background:var(--red-soft);color:var(--red);font:600 13px/1.6 var(--font)}
+
+.speech-options { display:flex; gap:10px; flex-wrap:wrap; align-items:end; padding-block:10px }
+.speech-options label { display:grid; gap:5px; flex:1 1 145px; min-width:0 }
+.speech-options input:not([type=checkbox]), #voice-sample { min-width:0; padding:9px; border:1px solid var(--border); border-radius:6px }
+#voice-sample { flex:1 1 240px }
+#voice-capabilities { align-self:center }

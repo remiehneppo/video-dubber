@@ -1,6 +1,7 @@
 """Public model/voice choices from the providers configured on the server."""
 import asyncio
 import re
+from typing import Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -23,6 +24,31 @@ _CATALOG_STAGE_ROLES: tuple[str, ...] = (
     "tts_semantic_gate",
     "source_normalization",
 )
+
+
+class SpeechOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    voice: str = Field("", max_length=200)
+    emotion: Literal["", "[cười]", "[thở dài]", "[hắng giọng]"] = ""
+    speaker: str = Field("", max_length=100)
+    phoneme_dict: dict[str, str] = Field(default_factory=dict, max_length=100)
+
+    @field_validator("phoneme_dict")
+    @classmethod
+    def validate_terms(cls, values):
+        if any(not term.strip() or not ipa.strip() or len(term) > 100 or len(ipa) > 200 for term, ipa in values.items()):
+            raise ValueError("Invalid pronunciation")
+        return values
+
+
+class SpeechPreview(BaseModel):
+    stream: bool = False
+    speech: SpeechOptions = Field(default_factory=SpeechOptions)
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    text: str = Field(min_length=1, max_length=1000)
+    model: str | None = Field(None, max_length=200)
+    voice: str | None = Field(None, max_length=200)
+    job_id: str | None = Field(None, min_length=1, max_length=200)
 
 
 class ProviderSelection(BaseModel):
@@ -154,11 +180,17 @@ async def provider_catalog(config: DubberConfig) -> dict:
             "llm": llm_ids,
             "tts": list(dict.fromkeys(row["id"] for row in tts)),
         },
+        "tts_capabilities": {
+            row["id"]: {
+                key: row[key] for key in ("mode", "sample_rate", "sample_rates", "max_batch_size", "capabilities", "emotion_tags")
+                if key in row
+            } for row in tts
+        },
         "voices": [
             {
                 "id": row["id"],
                 "name": str(row.get("name") or row["id"]),
-                "source": "cloned" if row.get("source") == "cloned" else "preset",
+                "source": "cloned" if row.get("source") in ("custom", "cloned") else "preset",
                 "description": str(row.get("description") or ""),
             }
             for row in voices

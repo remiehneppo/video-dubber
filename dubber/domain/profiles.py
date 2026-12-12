@@ -41,6 +41,7 @@ class DomainProfile:
     prompt_summary: str
     glossary_seeds: list[dict[str, object]] = field(default_factory=list)
     forbidden_translations: dict[str, list[str]] = field(default_factory=dict)
+    phoneme_dict: dict[str, str] = field(default_factory=dict)
 
     @property
     def artifact_id(self) -> str:
@@ -212,6 +213,7 @@ def _load_calculus_profile() -> DomainProfile:
         profile_id=str(data.get("id", "calculus")),
         version=str(data.get("version", "1")),
         prompt_summary=str(data.get("prompt_summary", "")).strip(),
+        phoneme_dict=dict(data.get("phoneme_dict") or {}),
         glossary_seeds=list(data.get("glossary_seeds", [])),
         forbidden_translations={
             str(key): [str(item) for item in value]
@@ -227,6 +229,7 @@ def _load_ai_programming_profile() -> DomainProfile:
         profile_id=str(data.get("id", "ai_programming")),
         version=str(data.get("version", "1")),
         prompt_summary=str(data.get("prompt_summary", "")).strip(),
+        phoneme_dict=dict(data.get("phoneme_dict") or {}),
         glossary_seeds=list(data.get("glossary_seeds", [])),
         forbidden_translations={
             str(key): [str(item) for item in value]

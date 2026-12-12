@@ -25,7 +25,7 @@ const Studio = (() => {
     while (sessions.size >= MAX_SESSIONS) {
       let evictKey = null;
       for (const [key, entry] of sessions) {
-        if (entry.drafts.size === 0) {
+        if (entry.drafts.size === 0 && !entry.defaults) {
           evictKey = key;
           break;
         }
@@ -39,7 +39,8 @@ const Studio = (() => {
   }
 
   function isNoop(cue, d) {
-    return d.display_text === cue.display_text && d.spoken_text === cue.spoken_text
+    return (!d.speech || JSON.stringify(d.speech) === JSON.stringify(cue.speech_override || {}))
+      && d.display_text === cue.display_text && d.spoken_text === cue.spoken_text
       && (d.start_ms == null || d.start_ms === cue.start_ms) && (d.end_ms == null || d.end_ms === cue.end_ms);
   }
 
@@ -50,13 +51,13 @@ const Studio = (() => {
       const cue = current.cues.find(c => c.cue_id === id);
       if (!cue || isNoop(cue, d)) s.drafts.delete(id);
     }
-    return s.drafts.size > 0;
+    return s.drafts.size > 0 || Boolean(s.defaults);
   }
 
   async function mount(job, polling = false) {
     const epoch = state.epoch;
     const payload = await api(url(job.job_id, "editor"));
-    if (epoch !== state.epoch) return;
+    if (epoch !== state.epoch || (polling && state.busy)) return;
     const previousOutput = current?.job_id === job.job_id ? current.output_revision : null;
     const revision = current?.job_id === job.job_id && dirty() ? current.revision : payload.revision;
     current = { ...payload, revision, has_output: job.has_output, running: ["running", "pending", "pause_requested"].includes(job.status) || state.queued.has(job.job_id) };
@@ -68,9 +69,37 @@ const Studio = (() => {
       el("job-detail").insertBefore(root, el("job-detail").querySelector(".job-layout"));
       root.innerHTML = `<div class="studio-heading"><div><h3>Biên tập lồng tiếng</h3><p id="studio-state"></p></div><div class="studio-buttons"><button class="button" id="studio-save">Lưu lời sửa</button><button class="button primary" id="studio-regenerate">Tạo lại phần đã sửa</button></div></div>
         <div class="studio-grid"><div class="studio-media panel"><div class="studio-toolbar"><label>Nghe và xem<select id="studio-track" aria-label="Chọn video nguồn hoặc bản lồng tiếng"><option value="source">Video nguồn</option><option value="output">Bản lồng tiếng hiện tại</option></select></label><span id="studio-provider" class="badge"></span></div><div class="studio-video-wrap"><video controls preload="metadata" id="studio-video" aria-label="Video đang biên tập"></video><div id="studio-subtitle-overlay" class="studio-subtitle-overlay" hidden></div></div><p id="studio-media-status" role="status"></p><div class="studio-timeline-controls" role="group" aria-label="Thu phóng timeline"><span>Timeline</span><button type="button" class="button" id="studio-zoom-out" aria-label="Thu nhỏ timeline">−</button><output id="studio-zoom-level" aria-live="polite">1×</output><button type="button" class="button" id="studio-zoom-in" aria-label="Phóng to timeline">+</button><button type="button" class="button" id="studio-zoom-fit">Vừa khung</button></div><div class="studio-timeline-scroll" id="studio-timeline-scroll" tabindex="0" role="region" aria-label="Timeline câu thoại, cuộn ngang khi phóng to"><div class="studio-timeline" id="studio-timeline" aria-label="Mốc câu thoại"><canvas id="studio-waveform-canvas" class="studio-waveform-canvas" aria-hidden="true"></canvas></div></div><audio id="studio-audio" controls preload="none" hidden aria-label="Giọng đọc của câu đang chọn"></audio><p class="muted">Khi phóng to, lăn chuột trên timeline, vuốt ngang hoặc kéo thanh cuộn để di chuyển. Câu màu đỏ có giọng tràn khung. Lời sửa vào video sau khi tạo giọng, nghe duyệt và xuất bản thành công.</p></div>
-        <div class="panel studio-script"><div class="studio-toolbar"><input id="studio-search" type="search" placeholder="Tìm lời thoại…" aria-label="Tìm lời thoại"><select id="studio-filter" aria-label="Lọc lời thoại"><option value="all">Tất cả câu</option><option value="review">Cần duyệt TTS</option><option value="stale">Cần tạo lại giọng</option><option value="warning">Có cảnh báo</option></select><button class="button" id="studio-select">Chọn các câu đang lọc</button></div><div id="studio-cues" class="studio-cues"></div><div class="studio-fields" id="studio-fields"><div id="studio-inline-review" class="studio-inline-review" hidden><div class="row-between"><strong style="color:var(--orange)">⚠ Cần duyệt TTS: <span id="inline-review-id"></span></strong><span class="badge waiting_review" id="inline-review-code"></span></div><p id="inline-review-reason" class="muted" style="margin:6px 0 8px;font-size:12px"></p><div id="inline-review-suggestion" class="notice" hidden><b>Đề xuất rút gọn:</b><p id="inline-suggestion-text" style="margin:4px 0"></p><button type="button" class="button" id="inline-apply-suggestion">Dùng đề xuất này</button></div><div class="studio-buttons" style="margin-top:8px"><button type="button" class="button primary" id="inline-save-decision">✓ Lưu lời sửa & Chốt câu này</button><button type="button" class="button" id="inline-retry-decision">↻ Thử lại không sửa</button></div></div><div id="studio-pacing-meter" class="studio-pacing-meter" role="status"><span id="studio-syl-badge" class="badge completed">1.0×</span><span id="studio-syl-text">0 âm tiết</span><button type="button" class="button" id="studio-ai-shorten" title="Rút gọn câu bằng AI">✨ Rút gọn AI</button></div><p id="studio-cue-info"></p><p id="studio-timing-warning" class="studio-timing-warning" role="status" hidden></p><div class="studio-timing-tools"><label>Bắt đầu <input id="studio-time-start" type="number" step="50"> ms</label><label>Kết thúc <input id="studio-time-end" type="number" step="50"> ms</label><button type="button" class="button" id="studio-shift-left" title="Tua sớm 50ms (Alt+[)">-50ms</button><button type="button" class="button" id="studio-shift-right" title="Kéo dài 50ms (Alt+])">+50ms</button></div><label class="check-field" style="margin:4px 0 8px"><input type="checkbox" id="studio-sync-text"><span>Đồng bộ lời đọc theo phụ đề</span></label><label>Phụ đề hiển thị<textarea id="studio-display" rows="3"></textarea></label><label>Nội dung phát âm<textarea id="studio-spoken" rows="3"></textarea></label><div class="studio-buttons"><button class="button" id="studio-listen-source">Nghe nguồn</button><button class="button" id="studio-listen-tts">Nghe giọng hiện tại</button><button class="button" id="studio-listen-sync" title="Xem video với giọng tiếng Việt">▶ Khớp video</button></div><details><summary>Văn bản và thông số của audio hiện tại</summary><p id="studio-final-text"></p><p id="studio-quality"></p></details></div></div></div>`;
+        <div class="panel studio-script"><div class="studio-toolbar"><input id="studio-search" type="search" placeholder="Tìm lời thoại…" aria-label="Tìm lời thoại"><select id="studio-filter" aria-label="Lọc lời thoại"><option value="all">Tất cả câu</option><option value="review">Cần duyệt TTS</option><option value="stale">Cần tạo lại giọng</option><option value="estimated">Dự kiến quá dài</option><option value="overflow">Audio bị tràn</option><option value="missing">Chưa có audio</option><option value="warning">Có cảnh báo</option></select><button class="button" id="studio-select">Chọn các câu đang lọc</button></div><div id="studio-cues" class="studio-cues"></div><div class="studio-fields" id="studio-fields"><div id="studio-inline-review" class="studio-inline-review" hidden><div class="row-between"><strong style="color:var(--orange)">⚠ Cần duyệt TTS: <span id="inline-review-id"></span></strong><span class="badge waiting_review" id="inline-review-code"></span></div><p id="inline-review-reason" class="muted" style="margin:6px 0 8px;font-size:12px"></p><div id="inline-review-suggestion" class="notice" hidden><b>Đề xuất rút gọn:</b><p id="inline-suggestion-text" style="margin:4px 0"></p><button type="button" class="button" id="inline-apply-suggestion">Dùng đề xuất này</button></div><div class="studio-buttons" style="margin-top:8px"><button type="button" class="button primary" id="inline-save-decision">✓ Lưu lời sửa & Chốt câu này</button><button type="button" class="button" id="inline-retry-decision">↻ Thử lại không sửa</button></div></div><div id="studio-pacing-meter" class="studio-pacing-meter" role="status"><span id="studio-syl-badge" class="badge completed">1.0×</span><span id="studio-syl-text">0 âm tiết</span><button type="button" class="button" id="studio-ai-shorten" title="Rút gọn câu bằng AI">✨ Rút gọn AI</button></div><p id="studio-cue-info"></p><p id="studio-timing-warning" class="studio-timing-warning" role="status" hidden></p><div class="studio-timing-tools"><label>Bắt đầu <input id="studio-time-start" type="number" step="50"> ms</label><label>Kết thúc <input id="studio-time-end" type="number" step="50"> ms</label><button type="button" class="button" id="studio-shift-left" title="Tua sớm 50ms (Alt+[)">-50ms</button><button type="button" class="button" id="studio-shift-right" title="Kéo dài 50ms (Alt+])">+50ms</button></div><label class="check-field" style="margin:4px 0 8px"><input type="checkbox" id="studio-sync-text"><span>Đồng bộ lời đọc theo phụ đề</span></label><label>Phụ đề hiển thị<textarea id="studio-display" rows="3"></textarea></label><label>Nội dung phát âm<textarea id="studio-spoken" rows="3"></textarea></label><div class="studio-buttons"><button class="button" id="studio-preview">▶ Nghe bản nháp</button><button class="button" id="studio-listen-source">Nghe nguồn</button><button class="button" id="studio-listen-tts">Nghe giọng hiện tại</button><button class="button" id="studio-listen-sync" title="Xem video với giọng tiếng Việt">▶ Khớp video</button></div><details><summary>Người nói và giọng đọc</summary>
+          <div class="speech-options">
+            <label>Người nói<input id="cue-speaker" maxlength="100" placeholder="Ví dụ: Người dẫn"></label>
+            <label>Giọng đọc<input id="cue-voice" list="cue-voices" maxlength="200" placeholder="Mặc định của dự án"></label>
+            <label>Biểu cảm VieNeu (thử nghiệm)<select id="cue-emotion"><option value="">Không thêm</option><option>[cười]</option><option>[thở dài]</option><option>[hắng giọng]</option></select></label>
+            <button type="button" class="button" id="speaker-default" hidden>Đặt giọng mặc định cho người nói</button>
+            <datalist id="cue-voices"></datalist>
+            <button class="button" id="assign-speaker" type="button">Gán cho các câu đã chọn</button>
+          </div>
+        </details><details><summary>Thay cách đọc trong dự án</summary>
+          <div class="speech-options">
+          <label>Thuật ngữ<input id="pron-term" maxlength="100"></label>
+          <label>Đọc thành<input id="pron-reading" maxlength="200"></label>
+          <label><input type="checkbox" id="pron-ipa"> Phiên âm IPA (VieNeu)</label>
+          <button type="button" class="button" id="pron-apply">Áp dụng cho các câu khớp</button></div>
+          <p id="cue-ipa"></p>
+          <p class="muted">Để trống cách đọc IPA để xóa phiên âm. Phân biệt hoa thường. Phụ đề giữ nguyên. Kiểm tra bản nháp trước khi lưu.</p>
+        </details><details><summary>Văn bản và thông số của audio hiện tại</summary><p id="studio-final-text"></p><p id="studio-quality"></p></details></div></div></div>`;
       el("studio-cue-info").insertAdjacentHTML("afterend", '<p id="studio-edit-note" class="muted" role="status" hidden></p><a class="button" id="studio-open-review" hidden>Mở duyệt TTS</a>');
       bind(job.job_id);
+      for (const id of ["cue-emotion", "pron-ipa", "cue-voice"]) el(id).parentElement.hidden = true;
+      if (payload.provider_mode !== "mock") api("/api/provider-settings").then(data => {
+        if (root !== el("studio-editor") || current?.job_id !== job.job_id) return;
+        const info = speechFeatures(data, payload.tts_model);
+        root.dataset.pcm = String(info.pcm);
+        el("cue-emotion").parentElement.hidden = !info.capabilities?.emotion_cues;
+        el("pron-ipa").parentElement.hidden = !info.capabilities?.phoneme_dict;
+        el("cue-voice").parentElement.hidden = !data.voices.length;
+        el("speaker-default").hidden = !data.voices.length;
+        el("cue-voices").replaceChildren(...data.voices.map(v => new Option(v.name, v.id)));
+      }).catch(err => toast(err.message, true));
     }
     const s = session(job.job_id);
     if (!payload.cues.some(c => c.cue_id === s.active)) s.active = payload.cues[0]?.cue_id;
@@ -134,6 +163,7 @@ const Studio = (() => {
   }
 
   function unmount() {
+    stopPreview();
     const video = el("studio-video");
     if (video) {
       video.pause();
@@ -178,6 +208,9 @@ const Studio = (() => {
     const q = s.search.toLocaleLowerCase("vi");
     return current.cues.filter(c => `${c.source_text} ${s.drafts.get(c.cue_id)?.display_text ?? c.display_text}`.toLocaleLowerCase("vi").includes(q))
       .filter(c => {
+        if (s.filter === "estimated") return c.fit_warning;
+        if (s.filter === "overflow") return Number(c.overflow_ms) >= 30;
+        if (s.filter === "missing") return !c.has_audio;
         if (s.filter === "review") return c.needs_review;
         if (s.filter === "stale") return c.stale || s.drafts.has(c.cue_id);
         if (s.filter === "warning") return c.needs_review || c.risk_flags?.length || c.warnings?.length || Number(c.overflow_ms) >= 30;
@@ -207,7 +240,7 @@ const Studio = (() => {
     el("studio-cues").innerHTML = filtered().map(c => {
       const isOverflow = Boolean(c.needs_review || Number(c.overflow_ms) >= 30);
       const badgeText = c.needs_review ? "⚠ Cần duyệt TTS" : (Number(c.overflow_ms) >= 30 ? `⚠ ${overflowLabel(c)}` : "");
-      return `<article class="studio-cue ${c.cue_id === s.active ? "active" : ""} ${isOverflow ? "overflow" : ""}"><input type="checkbox" data-check="${text(c.cue_id)}" aria-label="Chọn câu ${text(c.cue_id)}" ${s.selected.has(c.cue_id) ? "checked" : ""}><button data-cue="${text(c.cue_id)}" aria-current="${c.cue_id === s.active}"><span class="studio-cue-meta">${formatTime(c.start_ms)} → ${formatTime(c.end_ms)} · ${text(c.cue_id)} ${s.drafts.has(c.cue_id) ? '<b>Nháp chưa lưu</b>' : c.stale ? '<b>Cần tạo lại giọng</b>' : ""}</span>${badgeText ? `<span class="studio-overflow-badge">${text(badgeText)}</span>` : ""}<span class="studio-source">${text(c.source_text)}</span><span>${text(s.drafts.get(c.cue_id)?.display_text ?? c.display_text)}</span></button></article>`;
+      return `<article class="studio-cue ${c.cue_id === s.active ? "active" : ""} ${isOverflow ? "overflow" : ""}"><input type="checkbox" data-check="${text(c.cue_id)}" aria-label="Chọn câu ${text(c.cue_id)}" ${s.selected.has(c.cue_id) ? "checked" : ""}><button data-cue="${text(c.cue_id)}" aria-current="${c.cue_id === s.active}"><span class="studio-cue-meta">${formatTime(c.start_ms)} → ${formatTime(c.end_ms)} · ${text(c.cue_id)} ${text((s.drafts.get(c.cue_id)?.speech || c.speech)?.speaker || "")} ${s.drafts.has(c.cue_id) ? '<b>Nháp chưa lưu</b>' : c.stale ? '<b>Cần tạo lại giọng</b>' : ""}</span>${badgeText ? `<span class="studio-overflow-badge">${text(badgeText)}</span>` : ""}<span class="studio-source">${text(c.source_text)}</span><span>${text(s.drafts.get(c.cue_id)?.display_text ?? c.display_text)}</span></button></article>`;
     }).join("") || '<p class="studio-empty">Chưa có câu cần xử lý.</p>';
   }
 
@@ -274,6 +307,23 @@ const Studio = (() => {
     }
   }
 
+  function matchesTerm(term) {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp("(?<![\\p{L}\\p{N}_])" + escaped + "(?![\\p{L}\\p{N}_])", "gu");
+  }
+
+  function effectiveSpeech(cue, draft) {
+    if (!cue) return {};
+    const defaults = session(current.job_id).defaults || current.defaults || {};
+    const speech = { ...(draft?.speech || cue.speech_override) };
+    const speaker = speech.speaker || cue.speaker_id;
+    if (!speech.voice && Object.hasOwn(defaults.speakers || {}, speaker)) speech.voice = defaults.speakers[speaker];
+    const terms = Object.entries({...current.domain_terms, ...defaults.phoneme_dict})
+      .filter(([term]) => matchesTerm(term).test(draft?.spoken_text ?? cue.spoken_text));
+    speech.phoneme_dict = {...Object.fromEntries(terms), ...speech.phoneme_dict};
+    return speech;
+  }
+
   function renderActive() {
     const s = session(current.job_id), cue = current.cues.find(c => c.cue_id === s.active);
     const draft = s.drafts.get(s.active);
@@ -283,7 +333,18 @@ const Studio = (() => {
     if (el("studio-time-end")) el("studio-time-end").value = draft?.end_ms ?? cue?.end_ms ?? 0;
     renderEditAvailability();
     updatePacingMeter();
-    el("studio-cue-info").textContent = cue ? `${formatTime(draft?.start_ms ?? cue.start_ms)} → ${formatTime(draft?.end_ms ?? cue.end_ms)} · ${cue.cue_id}` : "Chưa có câu thoại";
+    const speech = draft?.speech || cue?.speech_override || {};
+    const effective = effectiveSpeech(cue, draft);
+    el("cue-voice").value = speech.voice || "";
+    el("cue-emotion").value = speech.emotion || "";
+    el("cue-speaker").value = speech.speaker || cue?.speaker_id || "";
+    el("cue-voice").placeholder = effective.voice || current.tts_voice || "Mặc định";
+    el("speaker-default").disabled = !cue?.editable || current.tts_review_pending;
+    el("cue-ipa").textContent = Object.entries(effective.phoneme_dict || {}).map(([k,v]) => k + " → " + v).join(" · ");
+    for (const id of ["cue-voice", "cue-speaker", "cue-emotion", "assign-speaker"]) el(id).disabled = !cue?.editable;
+    el("studio-preview").disabled = !cue || current.provider_mode === "mock";
+    el("pron-apply").disabled = !current.editable;
+    el("studio-cue-info").textContent = cue ? `${formatTime(draft?.start_ms ?? cue.start_ms)} → ${formatTime(draft?.end_ms ?? cue.end_ms)} · ${cue.cue_id} · ${effective.voice || current.tts_voice || "Mặc định"} · Ước tính ${(cue.estimated_duration_ms / 1000).toFixed(2)}s${cue.tts_duration_ms ? " · Audio " + (cue.tts_duration_ms / 1000).toFixed(2) + "s" : ""}` : "Chưa có câu thoại";
     el("studio-final-text").textContent = cue?.final_text || "Chưa có audio được tạo cho câu này.";
     el("studio-quality").textContent = cue ? `${cue.tts_duration_ms == null ? "Chưa có thời lượng audio" : `Audio ${(cue.tts_duration_ms / 1000).toFixed(2)} giây`} · ${cue.needs_review ? "Cần xử lý trong duyệt TTS" : (cue.fit_warning ? "Ước lượng lời dài hơn slot; nên kiểm tra hoặc rút gọn. " : "") + ((cue.warnings || []).join(", ") || overflowLabel(cue) || "Không có cảnh báo audio")}` : "";
     el("studio-listen-tts").disabled = !cue?.has_audio;
@@ -360,6 +421,7 @@ const Studio = (() => {
   }
 
   function choose(cueId, seek = true) {
+    stopPreview();
     const s = session(current.job_id);
     s.active = cueId;
     const cue = current.cues.find(c => c.cue_id === cueId);
@@ -386,10 +448,11 @@ const Studio = (() => {
     if (state.busy || !current) return false;
     const jobId = current.job_id, s = session(jobId);
     dirty();
-    if (!s.drafts.size) { toast("Không có lời sửa chưa lưu."); return true; }
+    if (!s.drafts.size && !s.defaults) { toast("Không có lời sửa chưa lưu."); return true; }
     if ([...s.drafts.values()].some(d => !d.display_text.trim() || !d.spoken_text.trim())) { toast("Phụ đề và lời đọc không được để trống.", true); return false; }
     state.busy = true;
-    const controls = [...el("studio-editor").querySelectorAll("button,textarea,input")].map(control => [control, control.disabled]);
+    const sent = structuredClone(s.drafts), defaults = s.defaults;
+    const controls = [...el("studio-editor").querySelectorAll("button,textarea,input,select")].map(control => [control, control.disabled]);
     controls.forEach(([control]) => control.disabled = true);
     const epoch = state.epoch;
     let ok = false;
@@ -399,16 +462,21 @@ const Studio = (() => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           revision: current.revision,
-          cues: [...s.drafts].map(([cue_id, draft]) => ({
+          defaults, cues: [...sent].map(([cue_id, draft]) => ({
             cue_id,
             display_text: draft.display_text,
-            spoken_text: draft.spoken_text,
+            spoken_text: draft.spoken_text, speech: draft.speech,
             ...(draft.start_ms != null ? { start_ms: draft.start_ms } : {}),
             ...(draft.end_ms != null ? { end_ms: draft.end_ms } : {}),
           })),
         }),
       });
-      s.drafts.clear(); state.dirty = false; ok = true;
+      for (const [id, draft] of sent) {
+        if (JSON.stringify(s.drafts.get(id)) === JSON.stringify(draft)) s.drafts.delete(id);
+      }
+      if (s.defaults === defaults) delete s.defaults;
+      state.dirty = s.drafts.size > 0 || Boolean(s.defaults);
+      ok = !state.dirty;
       if (epoch !== state.epoch) return ok;
       current = { ...current, ...payload }; renderCues(); renderActive(); drawTimeline();
       toast(payload.tts_review_pending
@@ -496,7 +564,7 @@ const Studio = (() => {
       }
       const prevDraft = s.drafts.get(cue.cue_id) || {};
       const draft = { ...prevDraft, display_text: el("studio-display").value, spoken_text: el("studio-spoken").value };
-      if (draft.display_text === cue.display_text && draft.spoken_text === cue.spoken_text && draft.start_ms == null && draft.end_ms == null) s.drafts.delete(cue.cue_id);
+      if (isNoop(cue, draft)) s.drafts.delete(cue.cue_id);
       else s.drafts.set(cue.cue_id, draft);
       state.dirty = dirty();
       renderCues();
@@ -655,7 +723,74 @@ const Studio = (() => {
       } catch { toast("Không phát được video nguồn trên trình duyệt này.", true); }
     };
 
+    function assignVoice(multiple) {
+      const s = session(jobId);
+      const cues = current.cues.filter(c => multiple ? s.selected.has(c.cue_id) : c.cue_id === s.active);
+      if (!cues.length || cues.some(c => !c.editable)) return toast("Hãy chọn các câu có thể sửa.", true);
+      for (const cue of cues) {
+        const draft = s.drafts.get(cue.cue_id) || { display_text: cue.display_text, spoken_text: cue.spoken_text };
+        const speech = { ...(draft.speech || cue.speech_override) };
+        for (const key of multiple ? ["voice", "speaker"] : ["voice", "speaker", "emotion"]) {
+          const value = el("cue-" + key).value.trim();
+          if (value) speech[key] = value; else delete speech[key];
+        }
+        s.drafts.set(cue.cue_id, { ...draft, speech });
+      }
+      state.dirty = dirty(); renderCues();
+    }
+    el("cue-emotion").onchange = el("cue-voice").oninput = el("cue-speaker").oninput = () => assignVoice(false);
+    el("assign-speaker").onclick = () => assignVoice(true);
+    function changeDefault(group, key, value) {
+      if (current.tts_review_pending || state.busy) return toast("Hoàn tất lượt duyệt hoặc lưu trước.", true);
+      const s = session(jobId), defaults = structuredClone(s.defaults || current.defaults || {});
+      defaults[group] ||= {};
+      if (value) defaults[group] = {...defaults[group], [key]: value};
+      else delete defaults[group][key];
+      s.defaults = defaults;
+      state.dirty = true;
+      renderActive();
+    }
+    el("speaker-default").onclick = () => {
+      const speaker = el("cue-speaker").value.trim(), voice = el("cue-voice").value.trim();
+      if (!speaker) return toast("Nhập tên người nói.", true);
+      if (!confirm((voice ? "Đặt " + voice : "Xóa giọng mặc định") + " cho " + speaker + "? Các câu có giọng riêng sẽ giữ nguyên.")) return;
+      el("cue-voice").value = "";
+      assignVoice(false);
+      changeDefault("speakers", speaker, voice);
+    };
+    el("studio-preview").onclick = event => {
+      const s = session(jobId), cue = current.cues.find(c => c.cue_id === s.active);
+      playPreview(event.currentTarget, {
+        stream: el("studio-editor").dataset.pcm === "true", text: el("studio-spoken").value, job_id: jobId, speech: effectiveSpeech(cue, s.drafts.get(s.active)),
+      });
+    };
+    el("pron-apply").onclick = () => {
+      const term = el("pron-term").value.trim(), reading = el("pron-reading").value.trim();
+      const ipa = el("pron-ipa").checked;
+      if (!term || (!reading && !ipa)) return toast("Nhập thuật ngữ và cách đọc.", true);
+      if (ipa) {
+        if (confirm("Cập nhật IPA cho “" + term + "” trong dự án, kể cả câu mới? Phiên âm riêng của câu được giữ nguyên.")) {
+          changeDefault("phoneme_dict", term, reading);
+        }
+        return;
+      }
+      const pattern = matchesTerm(term);
+      const s = session(jobId), changes = [];
+      for (const cue of current.cues) {
+        const draft = s.drafts.get(cue.cue_id) || { display_text: cue.display_text, spoken_text: cue.spoken_text };
+        const spoken_text = draft.spoken_text.replace(pattern, () => reading);
+        if (spoken_text === draft.spoken_text) continue;
+        if (!cue.editable) return toast("Có câu bị khóa. Hãy hoàn tất lượt duyệt trước.", true);
+        changes.push([cue.cue_id, { ...draft, spoken_text }]);
+      }
+      if (!changes.length) return toast("Không có lời đọc phù hợp.");
+      if (!confirm("Thay cách đọc trong " + changes.length + " câu? Các thay đổi sẽ nằm trong bản nháp.")) return;
+      for (const [id, draft] of changes) s.drafts.set(id, draft);
+      state.dirty = dirty();
+      renderCues(); renderActive(); drawTimeline();
+    };
     el("studio-listen-tts").onclick = () => {
+      stopPreview();
       const cue = current.cues.find(c => c.cue_id === session(jobId).active), player = el("studio-audio");
       document.querySelectorAll("audio").forEach(other => other.pause());
       player.hidden = false; player.src = url(jobId, `editor/audio/${encodeURIComponent(cue.cue_id)}`);

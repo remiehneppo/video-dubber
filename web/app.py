@@ -32,7 +32,8 @@ from web.video_download import (
     read_youtube_title_sidecar,
     sanitize_video_title,
 )
-from web.provider_settings import NAME_PATTERN, ProviderSelection, provider_catalog
+from web.voices import register_voices
+from web.provider_settings import NAME_PATTERN, SpeechPreview, ProviderSelection, provider_catalog
 
 from dubber.core.concurrency import ProviderConcurrency, role_concurrency_limits
 from dubber.core.config import load_config
@@ -315,6 +316,77 @@ def create_app(
         except (OSError, ValueError) as exc:
             raise HTTPException(503, "Không đọc được cấu hình provider trên máy chủ") from exc
         return await provider_catalog(config)
+
+    register_voices(app, lambda: load_config(selected_config_path or Path("config.example.yaml")).tts_service)
+
+    @app.post("/api/tts/preview")
+    async def preview_speech(payload: SpeechPreview):
+        import httpx
+        from fastapi.responses import Response
+        from dataclasses import replace
+        from dubber.providers.tts_openai_compatible import validate_wav, speech_catalog
+        from dubber.tts.speech import inference_text
+
+        service = load_config(selected_config_path or Path("config.example.yaml")).tts_service
+        model, voice = payload.model or service.model, payload.voice or service.voice
+        if payload.job_id:
+            root = _job_dir(workspace, payload.job_id)
+            _ensure_job_exists(root)
+            snapshot = read_json(root / "config.resolved.json")["config_snapshot"]["tts_service"]
+            model, voice = snapshot["model"], payload.speech.voice or snapshot["voice"]
+            if snapshot.get("base_url", service.base_url) != service.base_url:
+                raise HTTPException(409, "Địa chỉ TTS đã thay đổi so với dự án.")
+        url = f"{service.base_url.rstrip('/')}/audio/speech"
+        headers = {"Authorization": f"Bearer {service.api_key}"} if service.api_key else {}
+        body = {"input": inference_text(payload.text, payload.speech.model_dump()), "model": model, "voice": voice}
+        if payload.speech.phoneme_dict:
+            body["phoneme_dict"] = payload.speech.phoneme_dict
+        try:
+            try:
+                info = await speech_catalog(replace(service, model=model, voice=voice), [payload.speech.model_dump()])
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            if payload.stream:
+                if not (info.get("capabilities") or {}).get("streaming") or 24000 not in info.get("sample_rates", []):
+                    raise HTTPException(415, "Model không hỗ trợ PCM 24 kHz.")
+                from fastapi.responses import StreamingResponse
+
+                client = httpx.AsyncClient(timeout=60)
+                try:
+                    req = client.build_request("POST", url, headers=headers, json={
+                        **body, "response_format": "pcm", "sample_rate": 24000, "stream": True,
+                    })
+                    upstream = await client.send(req, stream=True)
+                    upstream.raise_for_status()
+                    if upstream.headers.get("x-sample-rate") != "24000" or not upstream.headers.get("content-type", "").startswith("audio/pcm"):
+                        raise HTTPException(415, "Định dạng PCM không tương thích.")
+                except BaseException:
+                    await client.aclose()
+                    raise
+
+                async def chunks():
+                    try:
+                        async for chunk in upstream.aiter_bytes():
+                            yield chunk
+                    finally:
+                        await upstream.aclose()
+                        await client.aclose()
+
+                return StreamingResponse(chunks(), media_type="audio/pcm",
+                                         headers={"Cache-Control": "no-store", "X-Sample-Rate": "24000"})
+
+            async with httpx.AsyncClient(timeout=60) as client:
+                result = await client.post(url, headers=headers, json={**body, "response_format": "wav"})
+                result.raise_for_status()
+                validate_wav(result.content)
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            retry = exc.response.headers.get("Retry-After")
+            raise HTTPException(status, "VieNeu từ chối yêu cầu nghe thử.",
+                                headers={"Retry-After": retry} if retry else None) from exc
+        except (httpx.HTTPError, ValueError) as exc:
+            raise HTTPException(502, "Không tạo được bản nghe thử. Kiểm tra server và giọng đọc.") from exc
+        return Response(result.content, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
     @app.get("/api/sources")
     def browse_sources(

@@ -678,3 +678,59 @@ def test_openai_compatible_tts_rejects_200_json_response(tmp_path: Path) -> None
     else:
         raise AssertionError("expected invalid TTS response to fail")
     assert not output.exists()
+
+
+def test_vieneu_batch_maps_indexes_and_rejects_corrupt_audio():
+    import base64
+    import pytest
+    from dubber.providers.tts_openai_compatible import decode_batch
+
+    wav = _wav_bytes()
+    valid = {"index": 1, "text": "B", "audio_base64": base64.b64encode(wav).decode()}
+    broken = {"index": 0, "text": "A", "audio_base64": base64.b64encode(wav[:-2]).decode()}
+    assert decode_batch({"items": [valid, broken]}, ["A", "B"]) == {1: wav}
+    assert decode_batch({"items": [valid]}, ["B", "A"]) == {}
+    with pytest.raises(ValueError, match="index"):
+        decode_batch({"items": [valid, valid]}, ["A", "B"])
+
+
+def test_batch_pause_prevents_second_413_half(monkeypatch):
+    import base64
+    import pytest
+    calls = []
+    real = httpx.AsyncClient
+
+    def handler(request):
+        texts = json.loads(request.content)["inputs"]
+        calls.append(texts)
+        if len(texts) > 2:
+            return httpx.Response(413)
+        return httpx.Response(200, json={"items": [
+            {"index": i, "text": text, "audio_base64": base64.b64encode(_wav_bytes()).decode()}
+            for i, text in enumerate(texts)
+        ]})
+
+    def check_pause():
+        if len(calls) == 2:
+            raise RuntimeError("paused")
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    provider = OpenAICompatibleTTSProvider(base_url="http://tts.test", api_key="test", model="test")
+    with pytest.raises(RuntimeError, match="paused"):
+        asyncio.run(provider.batch_audio(list("abcd"), check_pause=check_pause))
+    assert calls == [list("abcd"), list("ab")]
+
+
+def test_inherited_speech_and_synthesis_identity():
+    from dubber.tts.speech import resolve_speech, audio_settings, inference_text
+
+    defaults = {"speakers": {"A": "Mai"}, "phoneme_dict": {"AI": "job", "missing": "skip"}}
+    cue = {"speaker_id": "A", "spoken_text": "AI GPU"}
+    domain = {"GPU": "domain", "AI": "domain"}
+    inherited = resolve_speech(cue, {}, defaults, domain)
+    assert inherited == {"speaker": "A", "voice": "Mai", "phoneme_dict": {"AI": "job", "GPU": "domain"}}
+    assert audio_settings(inherited, "nova") == audio_settings({**inherited, "speaker": "B"}, "nova")
+    own = {"voice": "Lan", "phoneme_dict": {"AI": "cue"}, "emotion": "[cười]"}
+    result = resolve_speech(cue, {"speech": own}, defaults, domain)
+    assert result["voice"] == "Lan" and result["phoneme_dict"]["AI"] == "cue"
+    assert inference_text("Xin chào ", result) == "[cười] Xin chào"

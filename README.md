@@ -5,7 +5,7 @@
 New jobs created in Studio now stop at three human checkpoints:
 
 1. **Source review** after ASR: listen and correct transcript text before glossary extraction or translation. Raw recognition output and segment timings remain unchanged. Corrected wording uses segment timing; original word alignment is not fabricated for edited text.
-2. **Script review** after translation and any required QA review: approve subtitle text and spoken text before any TTS calls. Length estimates are informational and use the current voice's measured speech rate when available.
+2. **Script review** after translation and any required QA review: approve subtitle text and spoken text before production TTS. Explicit draft previews send unapproved text to the configured provider and may incur charges. They do not approve or publish anything. Length estimates are informational and use the current voice's measured speech rate when available.
 3. **Audio review** after synthesis: listen to individual cues or the complete speech preview, fix problematic lines, and explicitly publish the video. Regeneration in this workflow never renders MP4 automatically.
 
 Editing spoken text invalidates that cue's speech; editing subtitle text reuses compatible speech. Both require script approval again. Automatic shortening produces a proposal for review instead of replacing approved text. Protected terms and mandatory semantic/audio checks still apply.
@@ -409,10 +409,59 @@ Mock mode still downloads the real video; it only mocks pipeline providers.
 The new-job form lets you choose ASR, LLM and TTS models and a TTS voice.
 Model suggestions come from each configured provider's `GET /models`; model
 names can also be entered manually for aliases not advertised by the server.
-Voices come from the configured TTS server's `GET /voices`, grouped by
-`source: preset` and `source: cloned`. Use **Tải lại danh sách** after adding a
-cloned voice on the TTS server. This form selects saved clones; cloning audio
-and managing server voices remain on the TTS server.
+Voices come from the configured TTS server's `GET /voices`. The catalog groups
+both `custom` and `cloned` under saved clones. **Tải lại danh sách** refreshes
+the catalog. Use **Nghe thử** for a sample or **Nghe bản nháp** in Studio.
+
+#### VieNeu v3 Turbo
+
+Set `tts_service.base_url` to the service URL ending in `/v1` and choose the
+model ID from `/models`. Set `tts_service.batch_size: 8` to try batching on
+new jobs. The default of 1 keeps single synthesis. Only a matching model
+advertising batching and a maximum batch size enables this path. Contiguous
+compatible cues share a request, capped at 60 seconds of timeline windows.
+An individual long cue uses single inference. HTTP 413 splits the group.
+Invalid or missing audio falls back to single synthesis. Ambiguous indexes
+fail the request. Quality checks and checkpoints remain per cue.
+
+**Quản lý giọng tùy chỉnh** uses the optional `VIDEO_DUBBER_VOICE_ADMIN_KEY`
+environment variable on the web backend. Use a separate random key over
+HTTPS or loopback. Without it, enrollment, denoising and deletion are disabled.
+The operator enters this key in the form. Only upload authorized 3–8 second
+PCM16 WAV samples up to 4 MB. Enrollment persists the voice on the shared
+server. Deletion affects all clients and may prevent regeneration of old jobs.
+Duplicate name checks are best effort across concurrent clients.
+
+- `GET /api/voices` lists voices. Send raw WAV with `X-Voice-Key` to
+  `POST /api/voices/denoise` or `POST /api/voices?name=Mai&consent=true`.
+  `DELETE /api/voices/{name}` requires the same header.
+- `POST /api/tts/preview` accepts JSON with `text` and optional `model`,
+  `voice`, `job_id`, `speech` and `stream`. Default output is WAV. Streaming
+  returns 24 kHz mono PCM16. Preview does not publish or checkpoint audio.
+- Each editor cue supports a `speech` object with optional `speaker`, `voice`,
+  `phoneme_dict` and `emotion`. Studio can assign a voice to selected cues
+  and replace spoken terms across existing cues. IPA and experimental emotion
+  cues require VieNeu support. Only the inference input receives emotion tags.
+- `GET` and `PUT` on `/api/jobs/{id}/speakers` and
+  `/api/jobs/{id}/pronunciations` use the editor revision and a `cues` map.
+  Values are speaker/voice pairs or word-to-IPA maps respectively. PUT
+  replaces that setting for each supplied cue. Send an empty map for a cue
+  to clear it. Reload after 409. The editor returns effective `speech` and
+  explicit `speech_override` separately. Send only overrides in cue edits.
+- `PUT /api/jobs/{id}/editor` also accepts `defaults` alongside `revision`
+  and `cues` (use an empty list for a defaults-only edit). Supply the complete
+  map, for example `{"speakers":{"Host":"adam_bua"},"phoneme_dict":{"AI":"ai"}}`.
+  The speaker maps to an exact catalog ID. A cue override wins over its
+  speaker mapping, then the job voice applies. For pronunciation, cue IPA
+  overrides job IPA and domain profile YAML `phoneme_dict` entries.
+  Studio applies matching job terms to future lines too. Defaults changes
+  require script approval again. Timing-only edits can reuse compatible raw
+  audio while rerunning validation and alignment.
+- Preview uses the selected model's advertised formats. HTTP 415 permits WAV
+  fallback. A 429 pauses preview retries for the advertised Retry-After.
+  If a VieNeu voice is missing, select an exact ID before retrying.
+- `GET /api/jobs/{id}/tts-metrics` summarizes the current manifest, including
+  audio duration, retries and cues whose final attempt used batch audio.
 
 All three input APIs accept optional `asr_model`, `llm_model`, `tts_model` and
 `tts_voice` fields (JSON for trusted files/URLs, query parameters for uploads).

@@ -223,3 +223,61 @@ def test_editor_v2_timing_overrides_peaks_and_shorten(completed_job):
     preserved_cue = next(c for c in preserved_resp.json()["cues"] if c["cue_id"] == cue["cue_id"])
     assert preserved_cue["start_ms"] == 50
     assert preserved_cue["spoken_text"] == "Updated text only."
+
+
+def test_speech_override_invalidates_only_affected_audio(completed_job):
+    client, root, base = completed_job
+    editor = client.get(base + "/editor").json()
+    cue = editor["cues"][0]
+    update = {key: cue[key] for key in ("cue_id", "display_text", "spoken_text")}
+    update["speech"] = {"voice": "Mai", "speaker": "Host", "phoneme_dict": {"AI": "ai"}}
+    changed = client.put(base + "/editor", json={"revision": editor["revision"], "cues": [update]}).json()
+    assert changed["stale_count"] == 1
+    assert changed["cues"][0]["speech"] == update["speech"]
+    assert client.post(base + "/editor/regenerate", json={"revision": changed["revision"]}).status_code == 202
+    assert client.get(base + "/editor").json()["stale_count"] == 0
+    assert client.get(base + "/tts-metrics").json()["segments"] == len(editor["cues"])
+
+
+def test_speaker_and_pronunciation_edits_share_editor_revision(completed_job):
+    client, _, base = completed_job
+    initial = client.get(base + "/speakers").json()
+    key = next(iter(initial["cues"]))
+    initial["cues"] = {key: {"speaker": "Guest", "voice": "Test"}}
+    assert client.put(base + "/speakers", json=initial).status_code == 200
+    assert client.put(base + "/speakers", json=initial).status_code == 409
+    data = client.get(base + "/pronunciations").json()
+    data["cues"] = {key: {"AI": "ai"}}
+    assert client.put(base + "/pronunciations", json=data).status_code == 200
+    assert client.get(base + "/speakers").json()["cues"][key] == initial["cues"][key]
+    assert client.get(base + "/pronunciations").json()["cues"][key] == {"AI": "ai"}
+
+
+def test_editor_default_voice_and_label_only_edit(completed_job):
+    client, _, base = completed_job
+    initial = client.get(base + "/editor").json()
+    cue = initial["cues"][0]
+    update = {k: cue[k] for k in ("cue_id", "display_text", "spoken_text")}
+    update["speech"] = {"speaker": "Dẫn"}
+    renamed = client.put(base + "/editor", json={"revision": initial["revision"], "cues": [update]}).json()
+    assert renamed["stale_count"] == 0
+    changed = client.put(base + "/editor", json={
+        "revision": renamed["revision"], "cues": [], "defaults": {"speakers": {"Dẫn": "Lan"}},
+    }).json()
+    assert changed["stale_count"] == 1 and changed["cues"][0]["speech"]["voice"] == "Lan"
+    assert changed["cues"][0]["speech_override"] == {"speaker": "Dẫn"}
+
+
+def test_timing_only_edit_uses_raw_audio(completed_job, monkeypatch):
+    client, root, base = completed_job
+    initial = client.get(base + "/editor").json()
+    cue = initial["cues"][0]
+    update = {k: cue[k] for k in ("cue_id", "display_text", "spoken_text")}
+    update["start_ms"] = cue["start_ms"] + 50
+    changed = client.put(base + "/editor", json={"revision": initial["revision"], "cues": [update]}).json()
+    assert changed["stale_count"] == 1
+    monkeypatch.setattr("dubber.pipeline.stages.produce_mock_tts_segment", lambda **kw: pytest.fail("synthesized"))
+    assert client.post(base + "/editor/regenerate", json={"revision": changed["revision"]}).status_code == 202
+    after = client.get(base + "/editor").json()
+    assert after["stale_count"] == 0
+    assert after["cues"][0]["start_ms"] == update["start_ms"]

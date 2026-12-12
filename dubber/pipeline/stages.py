@@ -1,4 +1,7 @@
 from __future__ import annotations
+
+from dubber.providers.tts_openai_compatible import OpenAICompatibleTTSProvider, speech_catalog
+from dubber.tts.speech import inference_text, audio_settings, resolve_speech
 from dubber.core.job_control import JobPaused
 
 from copy import deepcopy
@@ -61,6 +64,7 @@ from dubber.tts.interactive_review import (
 from dubber.tts.segment_producer import (
     accept_semantic_tts_attempt,
     produce_mock_tts_segment,
+    realign_mock_segment,
     produce_provider_tts_segment,
 )
 from dubber.tts.track_mixer import assemble_commentary_track
@@ -2685,7 +2689,7 @@ def _tts_input_checksum(cues: list[dict[str, object]], ctx: StageContext) -> str
     tts_config = {
         key: value
         for key, value in vars(ctx.config.tts_service).items()
-        if key != "api_key"
+        if key not in {"api_key", "batch_size"}
     }
     payload = {
         "cue_set_checksum": _cue_set_checksum(cues),
@@ -2923,9 +2927,12 @@ def _tts_row_from_completed_checkpoint(
         "spoken_text": _tts_text_for_segment(segment),
         "parent_segment_ids": list(segment.get("parent_segment_ids", [])),
     }
+    voice = ctx.config.tts_service.voice
+    if audio_settings(row.get("speech", {}), voice) != audio_settings(segment.get("speech", {}), voice):
+        return None
     if not required_keys.issubset(row) or any(row.get(key) != value for key, value in expected_values.items()):
         return None
-    return dict(row)
+    return {**row, "speech": segment.get("speech", {})}
 
 
 def run_tts(
@@ -2992,7 +2999,10 @@ def run_tts(
         raise RuntimeError("simulated crash at tts after 0 segments")
 
     manifest_path = ctx.paths.artifact_path("tts_manifest.v2.json")
-    existing_rows = list(read_json(manifest_path).get("segments", [])) if manifest_path.exists() else []
+    previous_manifest = read_json(manifest_path) if manifest_path.exists() else {}
+    existing_rows = previous_manifest.get("segments", [])
+    realign = {}
+    default_voice = ctx.config.tts_service.voice
     existing_by_id = {str(row["segment_id"]): row for row in existing_rows}
 
     rows_by_id: dict[str, dict[str, object]] = {}
@@ -3001,14 +3011,30 @@ def run_tts(
         cue_id = str(segment["segment_id"])
         prior_row = existing_by_id.get(cue_id)
         checkpoint_entry = checkpoint.segments[cue_id]
+        same_audio = (
+            prior_row is not None
+            and audio_settings(prior_row.get("speech", {}), default_voice) == audio_settings(segment.get("speech", {}), default_voice)
+            and prior_row.get("spoken_text") == segment.get("spoken_text")
+        )
+        same_timing = same_audio and (
+            prior_row.get("original_start_ms"), prior_row.get("original_end_ms")
+        ) == (segment["start_ms"], segment["end_ms"])
+        if (same_audio and not same_timing and prior_row.get("raw_audio_path")
+                and previous_manifest.get("input_checksum") == tts_input_checksum
+                and prior_row.get("final_text") == segment.get("spoken_text")
+                and not prior_row.get("final_error")):
+            raw = ctx.paths.resolve_relative(prior_row["raw_audio_path"])
+            if raw.is_file():
+                realign[index] = raw
         reusable = (
             checkpoint_entry.status == StageStatus.COMPLETED
-            and prior_row is not None
-            and prior_row.get("spoken_text") == segment.get("spoken_text")
+            and same_timing
             and ctx.paths.resolve_relative(str(prior_row["audio_path"])).exists()
         )
         if reusable:
             rows_by_id[cue_id] = {**prior_row, "display_text": segment.get("display_text", prior_row.get("display_text"))}
+            if "speech" in prior_row or "speech" in segment:
+                rows_by_id[cue_id]["speech"] = segment.get("speech", {})
         elif checkpoint_entry.status == StageStatus.COMPLETED:
             rebuilt_row = _tts_row_from_completed_checkpoint(ctx, segment, checkpoint_entry.artifact)
             if rebuilt_row is not None:
@@ -3024,6 +3050,18 @@ def run_tts(
         concurrency = ctx.require_concurrency()
         worker_count = max(concurrency.asr_limit, concurrency.llm_limit, concurrency.tts_limit)
         completed_count = 0
+
+        batch_audio = {}
+        batch_size = 1
+        provider = ctx.require_provider_bundle().tts if pending else None
+        if isinstance(provider, OpenAICompatibleTTSProvider):
+            ctx.check_pause()
+            selections = [seg.get("speech", {}) for _, seg in pending
+                          if str(seg.get("source_text", "")).strip() and _tts_text_for_segment(seg).strip()]
+            info = asyncio.run(speech_catalog(provider, selections)) if selections else {}
+            limit = info.get("max_batch_size")
+            if (info.get("capabilities") or {}).get("batching") is True and type(limit) is int:
+                batch_size = max(1, min(tts_config.batch_size, limit, 100))
 
         def produce(item: tuple[int, dict[str, object]]) -> dict[str, object]:
             index, segment = item
@@ -3058,6 +3096,8 @@ def run_tts(
                     text=tts_text if str(segment.get("source_text", "")).strip() else "",
                     provider_bundle=ctx.require_provider_bundle(),
                     ffmpeg=ctx.ffmpeg,
+                    initial_audio=realign[index].read_bytes() if index in realign else batch_audio.get(index),
+                    reused_raw=index in realign,
                     quality_retry_attempts=tts_config.quality_retry_attempts,
                     rephrase_attempts=tts_config.rephrase_attempts,
                     require_rephrase_approval=workflow.enabled(ctx.paths.root),
@@ -3132,6 +3172,8 @@ def run_tts(
                 row["source_text"] = segment["source_text"]
                 row["display_text"] = _tts_display_text_for_segment(segment)
                 row["spoken_text"] = _tts_text_for_segment(segment)
+                if segment.get("speech"):
+                    row["speech"] = segment["speech"]
                 row["parent_segment_ids"] = list(segment.get("parent_segment_ids", []))
                 if segment.get("tts_manual_action"):
                     row["manual_decision"] = str(segment["tts_manual_action"])
@@ -3173,10 +3215,41 @@ def run_tts(
                 )
                 completion_failures.clear()
                 try:
-                    run_bounded(pending, produce, max_workers=worker_count, on_completion=save_completion, check_pause=ctx.check_pause)
+                    start = 0
+                    while start < len(pending):
+                        ctx.check_pause()
+                        end = len(pending)
+                        if batch_size > 1:
+                            speech = pending[start][1].get("speech", {})
+                            end = start
+                            duration = 0
+                            while end < min(len(pending), start + batch_size):
+                                if audio_settings(pending[end][1].get("speech", {}), default_voice) != audio_settings(speech, default_voice):
+                                    break
+                                duration += int(pending[end][1]["duration_ms"])
+                                if duration > 60000 and end > start:
+                                    break
+                                end += 1
+                            inputs = {i: _tts_text_for_segment(seg) for i, seg in pending[start:end]
+                                      if i not in realign and str(seg.get("source_text", "")).strip() and seg.get("tts_manual_action") in (None, "edit")}
+                            ids = [i for i, value in inputs.items() if value.strip()]
+                            if len(ids) > 1:
+                                audio = asyncio.run(concurrency.run_tts(lambda: provider.batch_audio(
+                                    [inference_text(inputs[i], speech) for i in ids], check_pause=ctx.check_pause,
+                                    voice=speech.get("voice", ""),
+                                    phoneme_dict=speech.get("phoneme_dict"),
+                                )))
+                                batch_audio = {ids[k]: value for k, value in audio.items()}
+                                del audio
+                        run_bounded(pending[start:end], produce, max_workers=worker_count,
+                                    on_completion=save_completion, check_pause=ctx.check_pause)
+                        batch_audio.clear()
+                        start = end
                 except JobPaused:
                     raise
                 except BaseException:
+                    if not completion_failures:
+                        raise
                     non_manual = [error for error in completion_failures if not is_manual_tts_review_error(error)]
                     if non_manual:
                         raise non_manual[0]
@@ -3261,7 +3334,10 @@ def run_tts(
         for index, segment in pending:
             ctx.check_pause()
             cue_id = str(segment["segment_id"])
-            row = produce_mock_tts_segment(paths=ctx.paths, segment=segment)
+            if index in realign:
+                row = realign_mock_segment(ctx.paths, segment, realign[index], existing_by_id[cue_id]["tts_duration_ms"])
+            else:
+                row = produce_mock_tts_segment(paths=ctx.paths, segment=segment)
             spoken_text = _tts_text_for_segment(segment)
             display_text = _tts_display_text_for_segment(segment)
             row["final_text"] = spoken_text
@@ -3270,6 +3346,8 @@ def run_tts(
             row["compression_ratio"] = 1.0
             row["display_text"] = display_text
             row["spoken_text"] = spoken_text
+            if segment.get("speech"):
+                row["speech"] = segment["speech"]
             row["semantic_metrics"] = {
                 "expected_text": spoken_text,
                 "transcript": spoken_text,
@@ -3401,14 +3479,26 @@ def _apply_tts_overrides(ctx: StageContext, segments: list[dict[str, object]]) -
         ctx.paths,
         expected_cue_set_checksum=_cue_set_checksum(segments),
     )
+    path = ctx.paths.artifact_path("tts_interactive_overrides.v1.json")
+    defaults = read_json(path).get("defaults", {}) if path.exists() else {}
+    domain_terms = _effective_domain_profile(ctx).phoneme_dict
     for segment in segments:
-        override = overrides.get(str(segment["segment_id"]))
-        if override is not None:
+        override = overrides.get(str(segment["segment_id"]), {})
+        speech = resolve_speech(segment, override, defaults, domain_terms)
+        if override:
             _apply_tts_override(segment, override)
+        if speech:
+            segment["speech"] = speech
+        for key in ("start_ms", "end_ms"):
+            if key in override:
+                segment[key] = int(override[key])
+        segment["duration_ms"] = int(segment["end_ms"]) - int(segment["start_ms"])
 
 
 def _apply_tts_override(segment: dict[str, object], override: dict[str, object]) -> None:
     action = str(override.get("action") or "edit")
+    if "speech" in override:
+        segment["speech"] = override["speech"]
     segment["tts_manual_action"] = action
     segment["display_text"] = str(override.get("display_text") or "")
     segment["spoken_text"] = str(override.get("spoken_text") or "")

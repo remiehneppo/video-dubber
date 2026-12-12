@@ -10,7 +10,7 @@ import wave
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from dubber.pipeline import workflow
 from dubber.core.job_control import job_lock, JobBusy
@@ -26,7 +26,49 @@ from dubber.tts.interactive_review import load_tts_interactive_overrides, OVERRI
 from dubber.tts.web_review import cue_set_checksum
 
 
+from web.provider_settings import SpeechOptions
+from dubber.domain import load_domain_profile
+from dubber.tts.speech import audio_settings, resolve_speech
+
+
+class SpeechDefaults(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    speakers: dict[str, str] = Field(default_factory=dict, max_length=200)
+    phoneme_dict: dict[str, str] = Field(default_factory=dict, max_length=100)
+
+    @field_validator("phoneme_dict")
+    @classmethod
+    def validate_terms(cls, values):
+        return SpeechOptions(phoneme_dict=values).phoneme_dict
+
+    @field_validator("speakers")
+    @classmethod
+    def validate_speakers(cls, values):
+        for speaker, voice in values.items():
+            if not speaker or not voice:
+                raise ValueError("Missing speaker or voice")
+            SpeechOptions(speaker=speaker, voice=voice)
+        return values
+
+
+class PronunciationEdits(BaseModel):
+    revision: str
+    cues: dict[str, dict[str, str]] = Field(min_length=1, max_length=10000)
+
+
+class SpeakerAssignment(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    speaker: str = Field("", max_length=100)
+    voice: str = Field("", max_length=200)
+
+
+class SpeakerEdits(BaseModel):
+    revision: str
+    cues: dict[str, SpeakerAssignment] = Field(min_length=1, max_length=10000)
+
+
 class CueEdit(BaseModel):
+    speech: SpeechOptions | None = None
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     cue_id: str = Field(min_length=1, max_length=200)
     display_text: str = Field(min_length=1, max_length=20000)
@@ -43,9 +85,10 @@ class ShortenRequest(BaseModel):
 
 
 class CueEdits(BaseModel):
+    defaults: SpeechDefaults | None = None
     model_config = ConfigDict(extra="forbid")
     revision: str = Field(min_length=1, max_length=64)
-    cues: list[CueEdit] = Field(min_length=1, max_length=10000)
+    cues: list[CueEdit] = Field(max_length=10000)
 
 
 class RegenerateCues(BaseModel):
@@ -146,10 +189,18 @@ def _editor(paths: WorkspacePaths) -> dict:
                 or (review_pending and any(str(cue["cue_id"]) not in review_ids for cue in cues)))
     settings = config.get("config_snapshot", {}).get("tts_service", {})
     cap = float(settings.get("max_speedup_ratio", 1.2))
-    samples = [(len(str(row.get("final_text", "")).split()), float(row.get("tts_duration_ms") or 0)) for row in rows.values()]
-    total_ms = sum(ms for count, ms in samples if count and ms > 0)
-    rate = sum(count for count, ms in samples if count and ms > 0) / (total_ms / 1000) if total_ms else 3.5
-    rate = max(1, min(8, rate))
+    defaults = overrides_raw.get("defaults", {})
+    project = config.get("config_snapshot", {}).get("project", {})
+    domain_terms = load_domain_profile(project.get("domain", ""), project.get("domain_profile", "")).phoneme_dict
+    rates = {}
+    for row in rows.values():
+        duration = float(row.get("tts_duration_ms") or 0)
+        count = count_vietnamese_syllables(str(row.get("final_text") or ""))
+        if duration <= 0 or not count or not row.get("audio_path") or row.get("final_error"):
+            continue
+        voice = row.get("speech", {}).get("voice") or settings.get("voice")
+        total, ms = rates.get(voice, (0, 0))
+        rates[voice] = (total + count, ms + duration)
     result = []
     for index, cue in enumerate(cues):
         cue_id = str(cue["cue_id"])
@@ -161,7 +212,16 @@ def _editor(paths: WorkspacePaths) -> dict:
         effective_dur = max(1, effective_end - effective_start)
         next_start = int(cues[index + 1]["start_ms"]) if index + 1 < len(cues) else effective_end
         silence = min(int(settings.get("max_overflow_ms", 6000)), max(0, next_start - effective_end - int(settings.get("overflow_reserve_ms", 120))))
-        stale = not row or row.get("spoken_text") != spoken or not (paths.root / str(row.get("audio_path", "missing"))).is_file()
+        speech = resolve_speech(cue, override, defaults, domain_terms)
+        count, ms = rates.get(speech.get("voice") or settings.get("voice"), (0, 0))
+        rate = max(1, min(8, count * 1000 / ms)) if ms else 3.5
+        stale = (
+            not row or row.get("spoken_text") != spoken
+            or audio_settings(row.get("speech", {}), settings.get("voice")) != audio_settings(speech, settings.get("voice"))
+            or row.get("original_start_ms", cue["start_ms"]) != effective_start
+            or row.get("original_end_ms", cue["end_ms"]) != effective_end
+            or not (paths.root / str(row.get("audio_path", "missing"))).is_file()
+        )
         spoken_syllables = count_vietnamese_syllables(spoken)
         budget = compute_syllable_budget(
             effective_dur,
@@ -187,6 +247,8 @@ def _editor(paths: WorkspacePaths) -> dict:
             "duration_ms": effective_dur,
             "display_text": display,
             "spoken_text": spoken,
+            "speech": speech,
+            "speech_override": override.get("speech", {}),
             "editable": editable and cue_id not in review_ids,
             "needs_review": cue_id in review_required,
             "review_id": str(review.get("review_id", "")) if review_cue else None,
@@ -198,8 +260,8 @@ def _editor(paths: WorkspacePaths) -> dict:
             "tts_duration_ms": row.get("tts_duration_ms"),
             "overflow_ms": row.get("overflow_ms", 0),
             "warnings": row.get("warnings", []),
-            "estimated_duration_ms": round(len(spoken.split()) / rate * 1000),
-            "fit_warning": len(spoken.split()) / rate * 1000 > (effective_dur + silence) * cap,
+            "estimated_duration_ms": round(spoken_syllables / rate * 1000),
+            "fit_warning": spoken_syllables / rate * 1000 > (effective_dur + silence) * cap,
             "spoken_syllables": spoken_syllables,
             "available_silence_ms": int(budget["available_silence_ms"]),
             "effective_window_ms": int(budget["effective_window_ms"]),
@@ -218,6 +280,10 @@ def _editor(paths: WorkspacePaths) -> dict:
         "stale_count": sum(cue["stale"] for cue in result),
         "downloads": {"subtitles": bool(pub_files.get("subtitles") and workflow.published_file(paths.root, "subtitles")) or paths.artifact_path("subtitles.ass").is_file(), "audio": bool(pub_files.get("audio") and workflow.published_file(paths.root, "audio")) or (paths.audio_dir / "final_mix.wav").is_file()},
         "output_revision": pub_data.get("revision") or str(max((path.stat().st_mtime_ns for path in paths.output_dir.glob("*_vi.mp4")), default=0)),
+        "tts_voice": settings.get("voice"),
+        "tts_model": settings.get("model"),
+        "defaults": defaults,
+        "domain_terms": domain_terms,
         "provider_mode": config.get("provider_mode", "unknown"),
     }
 
@@ -256,6 +322,18 @@ def register_studio_routes(app: FastAPI, workspace: Path, resolve_job, manager_f
             raise HTTPException(409, "Cue content changed; reload before saving")
         return editor
 
+    @app.get("/api/jobs/{job_id}/tts-metrics")
+    def tts_metrics(job_id: str):
+        paths = paths_for(job_id)
+        manifest = paths.artifact_path("tts_manifest.v2.json")
+        rows = read_json(manifest)["segments"] if manifest.exists() else []
+        return {
+            "segments": len(rows),
+            "audio_ms": sum(row.get("tts_duration_ms") or 0 for row in rows),
+            "retries": sum(max(0, int(row.get("synthesis_attempts", 1)) - 1) for row in rows),
+            "batch_segments": sum(bool((row.get("provider_metadata") or {}).get("batch")) for row in rows),
+        }
+
     @app.get("/api/jobs/{job_id}/editor")
     def get_editor(job_id: str) -> dict:
         return _editor(paths_for(job_id))
@@ -265,6 +343,13 @@ def register_studio_routes(app: FastAPI, workspace: Path, resolve_job, manager_f
         paths = paths_for(job_id)
         with _write_lock(paths):
             editor = require_editable(paths, payload.revision)
+            if not payload.cues and payload.defaults is None:
+                raise HTTPException(422, "No edits")
+            defaults = editor["defaults"]
+            if payload.defaults is not None:
+                if editor["tts_review_pending"]:
+                    raise HTTPException(409, "Finish the active review before editing defaults")
+                defaults = payload.defaults.model_dump()
             by_id = {str(cue["cue_id"]): cue for cue in editor["cues"]}
             ids = [edit.cue_id for edit in payload.cues]
             if len(set(ids)) != len(ids) or not set(ids).issubset(by_id):
@@ -303,6 +388,9 @@ def register_studio_routes(app: FastAPI, workspace: Path, resolve_job, manager_f
                     "action": "edit",
                     "updated_at": utc_now_iso(),
                 }
+                speech = edit.speech.model_dump(exclude_defaults=True) if edit.speech else prev_override.get("speech")
+                if speech:
+                    record["speech"] = speech
                 eff_s = edit.start_ms if edit.start_ms is not None else prev_override.get("start_ms")
                 eff_e = edit.end_ms if edit.end_ms is not None else prev_override.get("end_ms")
                 if eff_s is not None:
@@ -311,7 +399,7 @@ def register_studio_routes(app: FastAPI, workspace: Path, resolve_job, manager_f
                     record["end_ms"] = int(eff_e)
                 overrides[edit.cue_id] = record
             write_json_atomic(paths.artifact_path(OVERRIDES_FILENAME), {
-                "schema_version": "2.0", "cue_set_checksum": checksum, "overrides": overrides,
+                "schema_version": "2.0", "cue_set_checksum": checksum, "overrides": overrides, "defaults": defaults,
             })
             if workflow.enabled(paths.root) and not editor["tts_review_pending"]:
                 current = workflow.payload(paths.root, "workflow.v1.json")
@@ -321,6 +409,46 @@ def register_studio_routes(app: FastAPI, workspace: Path, resolve_job, manager_f
                 store.mark_job(JobStatus.WAITING_REVIEW)
                 store.save()
             return _editor(paths)
+
+    @app.get("/api/jobs/{job_id}/pronunciations")
+    def pronunciations(job_id: str):
+        editor = _editor(paths_for(job_id))
+        return {"revision": editor["revision"], "cues": {
+            c["cue_id"]: c["speech"].get("phoneme_dict", {}) for c in editor["cues"]
+        }}
+
+    @app.get("/api/jobs/{job_id}/speakers")
+    def speakers(job_id: str):
+        editor = _editor(paths_for(job_id))
+        return {"revision": editor["revision"], "cues": {
+            c["cue_id"]: {k: c["speech"].get(k, "") for k in ("speaker", "voice")} for c in editor["cues"]
+        }}
+
+    def save_speech(job_id, revision, changes):
+        editor = _editor(paths_for(job_id))
+        if revision != editor["revision"]:
+            raise HTTPException(409, "Dự án đã thay đổi.")
+        rows = []
+        for cue in editor["cues"]:
+            key = cue["cue_id"]
+            if key in changes:
+                rows.append(CueEdit(cue_id=key, display_text=cue["display_text"], spoken_text=cue["spoken_text"],
+                                    speech={**cue["speech_override"], **changes[key]}))
+        if not rows or len(rows) != len(changes):
+            raise HTTPException(400, "Unknown or empty cue selection")
+        return save_editor(job_id, CueEdits(revision=revision, cues=rows))
+
+    @app.put("/api/jobs/{job_id}/pronunciations")
+    def set_pronunciations(job_id: str, payload: PronunciationEdits):
+        try:
+            changes = {k: {"phoneme_dict": SpeechOptions(phoneme_dict=v).phoneme_dict} for k, v in payload.cues.items()}
+        except ValueError as exc:
+            raise HTTPException(422, "Phiên âm không hợp lệ.") from exc
+        return save_speech(job_id, payload.revision, changes)
+
+    @app.put("/api/jobs/{job_id}/speakers")
+    def set_speakers(job_id: str, payload: SpeakerEdits):
+        return save_speech(job_id, payload.revision, {k: v.model_dump() for k, v in payload.cues.items()})
 
     @app.post("/api/jobs/{job_id}/editor/regenerate", status_code=202)
     def regenerate(job_id: str, payload: RegenerateCues, tasks: BackgroundTasks) -> dict:

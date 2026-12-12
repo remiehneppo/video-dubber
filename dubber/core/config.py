@@ -187,6 +187,7 @@ def load_config_mapping(raw: dict[str, Any]) -> DubberConfig:
             api_key=str(tts_service.get("api_key", "")),
             model=str(tts_service.get("model", "tts-1")),
             voice=str(tts_service.get("voice", "nova")),
+            batch_size=max(1, min(100, int(tts_service.get("batch_size", 1)))),
             quality_retry_attempts=int(tts_service.get("quality_retry_attempts", 3)),
             rephrase_attempts=int(tts_service.get("rephrase_attempts", 2)),
             max_speedup_ratio=float(tts_service.get("max_speedup_ratio", 1.2)),

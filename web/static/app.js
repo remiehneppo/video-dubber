@@ -149,7 +149,136 @@ async function fetchSearchedJobs() {
   }
 }
 
+let activePreview;
+function stopPreview() {
+  if (!activePreview) return;
+  const { controller, audio, button, label, url } = activePreview;
+  activePreview.context?.close();
+  activePreview = null;
+  controller.abort();
+  audio.pause();
+  if (url) URL.revokeObjectURL(url);
+  button.textContent = label;
+}
+
+async function playPCM(preview, response) {
+  const context = preview.context, reader = response.body.getReader();
+  let end = 0, remainder = new Uint8Array(0), last;
+  while (activePreview === preview) {
+    const { done, value } = await reader.read();
+    if (done || activePreview !== preview) break;
+    const bytes = new Uint8Array(remainder.length + value.length);
+    bytes.set(remainder); bytes.set(value, remainder.length);
+    const samples = new Int16Array(bytes.buffer, 0, Math.floor(bytes.length / 2));
+    remainder = bytes.slice(samples.byteLength);
+    if (!samples.length) continue;
+    const buffer = context.createBuffer(1, samples.length, 24000);
+    const channel = buffer.getChannelData(0);
+    for (let i = 0; i < samples.length; i++) channel[i] = samples[i] / 32768;
+    last = context.createBufferSource();
+    last.buffer = buffer;
+    last.connect(context.destination);
+    end = Math.max(context.currentTime + 0.03, end);
+    last.start(end);
+    end += buffer.duration;
+  }
+  if (activePreview !== preview) return;
+  if (!last || remainder.length) throw new Error("Dữ liệu giọng đọc chưa đầy đủ.");
+  if (context.currentTime >= end) stopPreview();
+  else last.onended = () => { if (activePreview === preview) stopPreview(); };
+}
+
+let previewBlockedUntil = 0;
+async function playPreview(button, payload) {
+  const toggle = activePreview?.button === button;
+  stopPreview();
+  if (toggle) return;
+  if (Date.now() < previewBlockedUntil) return toast("Máy chủ đang bận. Vui lòng chờ trước khi nghe thử lại.", true);
+  const preview = { controller: new AbortController(), audio: new Audio(), button, label: button.textContent };
+  activePreview = preview;
+  button.textContent = "■ Hủy nghe thử";
+  try {
+    if (window.AudioContext && window.ReadableStream && payload.stream) {
+      try {
+        preview.context = new AudioContext();
+        await preview.context.resume();
+      } catch { payload.stream = false; }
+    } else payload.stream = false;
+    const request = () => fetch("/api/tts/preview", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload), signal: preview.controller.signal,
+    });
+    let response = await request();
+    if (payload.stream && response.status === 415) {
+      payload.stream = false;
+      response = await request();
+    }
+    if (response.status === 429) {
+      const retry = response.headers.get("Retry-After") || "1";
+      const delay = Number.isFinite(Number(retry)) ? Number(retry) : Math.ceil((Date.parse(retry) - Date.now()) / 1000);
+      const seconds = Math.max(1, delay || 1);
+      previewBlockedUntil = Date.now() + seconds * 1000;
+      throw new Error("Máy chủ đang bận. Thử lại sau " + seconds + " giây.");
+    }
+    if (!response.ok) throw new Error((await response.json()).detail);
+    if (payload.stream) return await playPCM(preview, response);
+    const blob = await response.blob();
+    if (activePreview !== preview) return;
+    preview.url = URL.createObjectURL(blob);
+    preview.audio.src = preview.url;
+    preview.audio.onended = () => { if (activePreview === preview) stopPreview(); };
+    await preview.audio.play();
+  } catch (error) {
+    if (activePreview === preview) { stopPreview(); toast(error.message, true); }
+  }
+}
+
+async function manageVoice(event) {
+  const button = event.currentTarget;
+  const field = id => document.getElementById(id);
+  const headers = {"X-Voice-Key": field("voice-key").value};
+  let path = "/api/voices";
+  const options = {method: "POST", headers};
+  if (button.id === "voice-delete") {
+    const id = field("tts-voice").value;
+    if (!state.providerVoices?.some(v => v.id === id && v.source === "cloned")) return toast("Chọn giọng tùy chỉnh.", true);
+    if (!confirm("Xóa " + id + " khỏi máy chủ dùng chung? Các dự án dùng giọng này sẽ không thể tạo lại audio.")) return;
+    path += "/" + encodeURIComponent(id);
+    options.method = "DELETE";
+  } else {
+    options.body = field("voice-file").files[0];
+    if (!options.body || !field("voice-consent").checked) return toast("Chọn file và xác nhận quyền sử dụng.", true);
+    path += button.id === "voice-clean" ? "/denoise" : "?consent=true&name=" + encodeURIComponent(field("voice-name").value);
+  }
+  button.disabled = true;
+  try {
+    const response = await fetch(path, options);
+    if (!response.ok) throw new Error((await response.json()).detail);
+    if (button.id === "voice-clean") {
+      const player = field("voice-clean-player");
+      if (player.src) URL.revokeObjectURL(player.src);
+      player.src = URL.createObjectURL(await response.blob());
+      player.hidden = false;
+      await player.play();
+    } else {
+      field("voice-key").value = "";
+      field("voice-consent").checked = false;
+      field("voice-file").value = "";
+      await loadProviderSettings();
+      toast("Đã cập nhật thư viện giọng.");
+    }
+  } catch (err) { toast(err.message, true); }
+  finally { button.disabled = false; }
+}
+
 function bindUpload() {
+  for (const id of ["voice-clean", "voice-add", "voice-delete"]) document.getElementById(id).onclick = manageVoice;
+  document.getElementById("voice-preview").onclick = event => playPreview(event.currentTarget, {
+    stream: state.streamingPreview,
+    text: document.getElementById("voice-sample").value,
+    voice: document.getElementById("tts-voice").value,
+    model: document.getElementById("tts-model").value,
+  });
   const zone = document.getElementById("upload-zone");
   const input = document.getElementById("video-file");
   document.querySelectorAll("[data-source-mode]").forEach((button) => {
@@ -216,6 +345,12 @@ function ensureExtraStageRoleInputs() {
   }
 }
 
+function speechFeatures(data, model) {
+  const entry = Object.entries(data.tts_capabilities || {}).find(([id]) => id.toLowerCase() === model?.toLowerCase());
+  const info = entry?.[1] || {};
+  return {...info, pcm: Boolean(info.capabilities?.streaming && info.sample_rates?.includes(24000))};
+}
+
 async function loadProviderSettings() {
   if (state.providerSettingsLoading) return;
   state.providerSettingsLoading = true;
@@ -226,6 +361,17 @@ async function loadProviderSettings() {
   try {
     ensureExtraStageRoleInputs();
     const data = await api("/api/provider-settings");
+    const model = document.getElementById("tts-model");
+    model.oninput = () => {
+      const info = speechFeatures(data, model.value || data.defaults.tts_model);
+      state.streamingPreview = info.pcm;
+      document.getElementById("voice-library").hidden = !info.capabilities?.voice_enrollment;
+      document.getElementById("voice-clean").hidden = !info.capabilities?.denoise;
+      document.getElementById("voice-capabilities").textContent = [
+        info?.mode, info?.sample_rate && (info.sample_rate / 1000 + " kHz"),
+        info?.capabilities?.batching && ("Batch tối đa " + info.max_batch_size),
+      ].filter(Boolean).join(" · ");
+    };
     for (const kind of ["asr", "llm", "tts"]) {
       const input = document.getElementById(`${kind}-model`);
       if (!state.providerSettingsLoaded && !input.value) input.value = data.defaults[`${kind}_model`] || "";
@@ -279,6 +425,7 @@ async function loadProviderSettings() {
     const errors = Object.entries(data.errors).map(([key, message]) => `${labels[key]}: ${message}`);
     const presets = data.voices.filter(voice => voice.source === "preset").length;
     status.textContent = errors.length ? errors.join(" · ") : `Đã tải ${presets} giọng có sẵn và ${data.voices.length - presets} giọng clone.`;
+    model.oninput();
     state.providerSettingsLoaded = true;
   } catch (error) {
     status.textContent = `${error.message}. Có thể dùng cấu hình mặc định hoặc tải lại danh sách.`;

@@ -334,6 +334,11 @@ def save_tts_interactive_override(
     }
     if accepted_attempt is not None:
         override["accepted_attempt"] = accepted_attempt
+    for key in ("speech", "start_ms", "end_ms"):
+        if key in overrides.get(cue_id, {}):
+            override[key] = overrides[cue_id][key]
+    previous = paths.artifact_path(OVERRIDES_FILENAME)
+    defaults = read_json(previous).get("defaults", {}) if previous.exists() else {}
     overrides[cue_id] = override
     write_json_atomic(
         paths.artifact_path(OVERRIDES_FILENAME),
@@ -341,6 +346,7 @@ def save_tts_interactive_override(
             "schema_version": "2.0",
             "cue_set_checksum": cue_set_checksum,
             "overrides": overrides,
+            "defaults": defaults,
         },
     )
 

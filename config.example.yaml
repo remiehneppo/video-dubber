@@ -293,6 +293,7 @@ llm_optimization:
 stage_models: {}
 
 tts_service:
+  batch_size: 1  # Set to 8 for VieNeu batch inference after benchmarking.
   provider: openai_compatible
   # Endpoint gốc; adapter gọi POST {base_url}/audio/speech.
   base_url: ${TTS_BASE_URL}
